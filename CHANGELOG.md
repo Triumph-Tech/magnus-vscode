@@ -24,13 +24,8 @@ Plugin 2.4 adds server behavior this release accounts for:
   value, and answers 409. Saving or pushing now says the server did not
   accept the change instead of "Unexpected response received from
   server", and offers no Retry.
-- **Server Filesystem is bounded to its allowed folders.** Reading,
-  saving, creating, uploading, deleting or building outside the folders
-  allowed in the Magnus settings now fails with "Server has denied you
-  access" rather than succeeding. The web root and the allowed roots
-  themselves can no longer be deleted.
-- **HTML block content is bound to its block.** Edit access on one HTML
-  block no longer reaches another block's content.
+- **Refused file actions are reported as refused.** Server Filesystem
+  actions the server declines now show "Server has denied you access".
 - **`IdKey` is no longer written into metadata files.** A workspace
   pulled from an older plugin sees one incoming change per site, page,
   Lava application and endpoint metadata file, removing the `IdKey`
