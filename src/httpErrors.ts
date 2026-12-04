@@ -22,6 +22,7 @@ export type HttpFailureKind =
     | "unauthorized"
     | "forbidden"
     | "not-found"
+    | "rejected"
     | "server-error"
     | "other";
 
@@ -51,6 +52,9 @@ export function classifyHttpStatus(status: number): HttpFailureKind {
     }
     if (status === 404) {
         return "not-found";
+    }
+    if (status === 409) {
+        return "rejected";
     }
     if (status >= 500) {
         return "server-error";
@@ -85,6 +89,17 @@ export function describeHttpFailure(
                 message:
                     "The server no longer offers this resource. It may have been deleted, "
                     + "or its type may have been disabled in the Magnus settings.",
+                retryable: false
+            };
+        case "rejected":
+            // The save route answers 409 when the handler declined to store the
+            // content, which plugin 2.4 does on purpose for some writes (clearing
+            // a block setting that has a default). Retrying the same bytes gets
+            // the same answer.
+            return {
+                message:
+                    `${serverUrl} did not accept this change. Some values cannot be saved, `
+                    + "such as an empty block setting that has a default value.",
                 retryable: false
             };
         case "server-error":

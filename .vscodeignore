@@ -19,3 +19,5 @@ webpack.config.js
 !src/sql/webview/results.js
 !src/sql/webview/results.css
 .claude/**
+CLAUDE.md
+docs/**/*.md

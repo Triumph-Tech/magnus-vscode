@@ -1,10 +1,10 @@
 name: CI Package
 
 on:
-  # Manual only while the 1.2.0 work is prepared in the open repository.
-  # Restore the push trigger when the release is ready:
-  #   push:
-  #     branches: [ "main" ]
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
   workflow_dispatch:
 
 jobs:

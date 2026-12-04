@@ -6,7 +6,7 @@ import { join as pathJoin } from "path";
 import { LightFileStat } from "./lightFileStat";
 import { basename } from "path";
 import { Secrets } from "./secrets";
-import { MagnusHttpError } from "./httpErrors";
+import { MagnusHttpError, describeHttpFailure } from "./httpErrors";
 import { normalizeFlatTreeResponse } from "./flatTree";
 import { IStampObservation } from "./pollDecisions";
 
@@ -601,6 +601,11 @@ export class Api {
         }
         else if (result.status === 403) {
             throw new MagnusHttpError(result.status, "Server has denied you access to this resource.", url);
+        }
+        else if (result.status === 409) {
+            const { message } = describeHttpFailure(result.status, this.getServerBaseUrl(url));
+
+            throw new MagnusHttpError(result.status, message, url);
         }
         else if (result.status < 200 || result.status >= 300 || !result.data) {
             const message = typeof result.data === "object" ? JSON.stringify(result.data) : result.data;

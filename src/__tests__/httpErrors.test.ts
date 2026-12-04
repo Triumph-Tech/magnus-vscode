@@ -61,6 +61,16 @@ describe("describeHttpFailure", () => {
         expect(describeHttpFailure(403, url).message).toMatch(/permission/i);
     });
 
+    it("explains a refused save on a 409 and does not offer a retry", () => {
+        // Plugin 2.4 refuses to clear a block setting that has a default, and
+        // answers 409. The same bytes get the same answer, so Retry is noise.
+        const described = describeHttpFailure(409, url);
+        expect(classifyHttpStatus(409)).toBe("rejected");
+        expect(described.retryable).toBe(false);
+        expect(described.message).toMatch(/did not accept this change/);
+        expect(described.message).toContain(url);
+    });
+
     it("says a 5xx is not the user's workspace", () => {
         expect(describeHttpFailure(502, url).message).toMatch(/not with your workspace/i);
     });

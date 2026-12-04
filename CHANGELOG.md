@@ -2,13 +2,39 @@
 
 All notable changes to the **Magnus** VS Code extension are documented in this file. Format loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [1.2.0] - 2026-08-25
+## [1.2.0] - Unreleased
 
 This release combines two large additions: Local mode for pulled
 workspaces and the SQL tools that previously lived in our retired Azure
 Data Studio extension. Local mode requires the `tech.triumph.Magnus`
-plugin **2.4.0**; the SQL tools require plugin **2.0** or later. Cloud
-mode editing works unchanged on older plugins.
+plugin **2.4** (packaged as `Magnus-v2.4.plugin`, assembly `2.4.0`, the
+first packaged plugin since v2.2); the SQL tools require plugin **2.0**
+or later. Cloud mode editing works unchanged on older plugins.
+
+### Plugin 2.4 compatibility
+
+Plugin 2.4 adds server behavior this release accounts for:
+
+- **More block files in Cloud mode.** Any block without a dedicated
+  handler now exposes one file per Code Editor or Block Template
+  setting, named `{AttributeKey}.{ext}`. They appear only for people
+  with Administrate on the block. Local mode keeps them when pulling.
+- **Refused saves are explained.** The server declines some saves on
+  purpose, most visibly clearing a block setting that has a default
+  value, and answers 409. Saving or pushing now says the server did not
+  accept the change instead of "Unexpected response received from
+  server", and offers no Retry.
+- **Server Filesystem is bounded to its allowed folders.** Reading,
+  saving, creating, uploading, deleting or building outside the folders
+  allowed in the Magnus settings now fails with "Server has denied you
+  access" rather than succeeding. The web root and the allowed roots
+  themselves can no longer be deleted.
+- **HTML block content is bound to its block.** Edit access on one HTML
+  block no longer reaches another block's content.
+- **`IdKey` is no longer written into metadata files.** A workspace
+  pulled from an older plugin sees one incoming change per site, page,
+  Lava application and endpoint metadata file, removing the `IdKey`
+  line. Accepting it is safe.
 
 ### Added: SQL Tools
 

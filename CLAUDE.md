@@ -7,7 +7,7 @@ client. It talks to the Magnus Rock plugin installed on the user's Rock server.
 
 ```bash
 npm install
-npm test            # vitest, 408 tests across 26 files
+npm test            # vitest, 1400 tests across 54 files
 npm run build       # webpack, development mode
 npm run lint        # eslint
 ```
