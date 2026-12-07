@@ -3,6 +3,10 @@ import * as vscode from "vscode";
 import { Api } from "./api";
 import { Events } from "./events";
 import { IconCache } from "./iconCache";
+import { normalizeServer } from "./core/itemUris";
+import { matchNextChild, pathNames, placeKey } from "./core/pendingPlaces";
+import { isThemeNodeUri } from "./core/rootUris";
+import { LearnedLocation } from "./core/treeLocations";
 
 /** The custom scheme used in building URIs for Visual Studio Code. */
 const customUriSchemeInsecure = "ttmagnus";
@@ -16,6 +20,7 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
     private didChangeTreeData: vscode.EventEmitter<ITreeNode | undefined> = new vscode.EventEmitter<ITreeNode | undefined>();
     private treeNodeTable: Record<string, ITreeNode> = {};
     private parentItemLookup: Record<string, ITreeNode> = {};
+    private treeView: vscode.TreeView<ITreeNode | undefined>;
 
     // #region Constructors
 
@@ -26,7 +31,22 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
 
         context.subscriptions.push(vscode.workspace.registerFileSystemProvider(customUriSchemeInsecure, this));
         context.subscriptions.push(vscode.workspace.registerFileSystemProvider(customUriSchemeSecure, this));
-        context.subscriptions.push(vscode.window.registerTreeDataProvider("magnus-servers", this));
+
+        const treeView = vscode.window.createTreeView<ITreeNode | undefined>("magnus-servers", { treeDataProvider: this });
+        this.treeView = treeView;
+        context.subscriptions.push(treeView);
+
+        // Which rows are open, so pending changes can mark the closest row
+        // in view. A nicety only.
+        try {
+            context.subscriptions.push(
+                treeView.onDidExpandElement(event => this.noteExpanded(event.element, true)),
+                treeView.onDidCollapseElement(event => this.noteExpanded(event.element, false))
+            );
+        }
+        catch (error) {
+            console.error("Magnus: could not follow which rows are open in the Servers list", error);
+        }
 
         this.events.onServerAdded(this.onKnownServersChanged.bind(this));
         this.events.onServerRemoved(this.onKnownServersChanged.bind(this));
@@ -49,6 +69,8 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
     /** @inheritdoc */
     public dispose(): void {
         this.events = undefined;
+        this.learnedLocations.dispose();
+        this.expansionChanged.dispose();
     }
 
     // #endregion
@@ -60,9 +82,9 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
 
     /** @inheritdoc */
     public async getTreeItem(element: ITreeNode): Promise<vscode.TreeItem> {
-        const iconPath = await this.getTreeItemIconPair(element.serverUrl, element.itemDescriptor.icon, element.itemDescriptor.iconDark);
-
         this.treeNodeTable[element.resource.toString()] = element;
+
+        const iconPath = await this.getTreeItemIconPair(element.serverUrl, element.itemDescriptor.icon, element.itemDescriptor.iconDark);
 
         const node: vscode.TreeItem = {
             resourceUri: element.resource,
@@ -96,15 +118,30 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
     /** @inheritdoc */
     public async getChildren(element?: ITreeNode | undefined): Promise<ITreeNode[]> {
         if (!element) {
-            return await this.getServerNodes();
+            return this.getServerNodes();
         }
-        else if (!element.itemDescriptor.uri && !element.isServer) {
+
+        // VS Code can restore open rows at start up without telling us, but
+        // it always asks an open row for its children.
+        this.noteExpanded(element, true);
+
+        const children = await this.loadChildren(element);
+
+        // The rows just loaded can change which row is the closest in view.
+        this.fireExpansionChanged();
+
+        return children;
+    }
+
+    /** The children of a node, without counting it as open in the Servers list. */
+    private async loadChildren(element: ITreeNode): Promise<ITreeNode[]> {
+        if (!element.itemDescriptor.uri && !element.isServer) {
             return [];
         }
         else {
             const childItemDescriptors = await this.api.getChildItems(element.serverUrl, element.itemDescriptor.uri ?? "");
 
-            const items = childItemDescriptors.map(item => {
+            const items: ITreeNode[] = childItemDescriptors.map(item => {
                 return {
                     serverUrl: element.serverUrl,
                     resource: this.getResourceFromWebUrl(element.serverUrl, item.uri),
@@ -114,11 +151,28 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
             });
 
             for (const item of items) {
-                this.parentItemLookup[item.resource.toString()] = element;
+                const key = item.resource.toString();
+
+                this.parentItemLookup[key] = element;
+                // Known before the row is drawn, so a file's place can be
+                // worked out as soon as its folder has loaded.
+                this.treeNodeTable[key] = item;
             }
+
+            this.noteLocations(element, items);
 
             return items;
         }
+    }
+
+    /**
+     * The parent of a loaded node. `TreeView.reveal`, which pending changes
+     * use to show an item in the Servers list, needs this.
+     *
+     * @inheritdoc
+     */
+    public getParent(element: ITreeNode): ITreeNode | undefined {
+        return this.parentItemLookup[element.resource.toString()];
     }
 
     // #endregion
@@ -139,23 +193,23 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
     /**
      * Gets the nodes to use for the server list.
      *
+     * Built synchronously from the saved `KnownServers` list, with no
+     * network round-trips. We used to call `GetServer` per server here to obtain a
+     * descriptor, but the server currently returns only a placeholder icon
+     * string and no other useful fields, so the call blocked initial tree
+     * rendering for no payoff (visibly slow with many servers). If/when the
+     * server starts returning real per-server tooltips or menu URIs, re-add
+     * the fetch lazily and repaint individual rows via `didChangeTreeData`.
+     *
      * @returns An array of tree node items.
      */
-    private async getServerNodes(): Promise<ITreeNode[]> {
+    private getServerNodes(): ITreeNode[] {
         const nodes: ITreeNode[] = [];
         const servers = this.context.globalState.get<string[]>("KnownServers", []);
 
         for (const server of servers) {
             try {
                 const uri = vscode.Uri.parse(server);
-                let descriptor: IItemDescriptor | null = null;
-
-                try {
-                    descriptor = await this.api.getServerDescriptor(server);
-                }
-                catch (e) {
-                    console.log("Failed to get server descriptor.", e);
-                }
 
                 nodes.push({
                     serverUrl: server,
@@ -166,13 +220,10 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
                     }),
                     itemDescriptor: {
                         displayName: uri.authority,
-                        tooltip: descriptor?.tooltip || uri.authority,
+                        tooltip: uri.authority,
                         isFolder: true,
-                        icon: descriptor?.icon || "$(server)",
-                        iconDark: descriptor?.iconDark || "$(server)",
-                        buildUri: descriptor?.buildUri,
-                        uploadFileUri: descriptor?.uploadFileUri,
-                        uploadFolderUri: descriptor?.uploadFolderUri,
+                        icon: "$(server)",
+                        iconDark: "$(server)",
                         uri: ""
                     }
                 });
@@ -241,6 +292,23 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
 
         if (node.itemDescriptor.buildUri) {
             context = `${context}canBuild_`;
+        }
+
+        // Theme nodes get an additional marker so menus can show
+        // "Compile Theme" instead of the default "Deploy" label. The
+        // underlying command (`magnus.buildUrl`) is unchanged; only the
+        // per-menu title differs based on this marker.
+        if (isThemeNodeUri(node.itemDescriptor.uri)) {
+            context = `${context}isTheme_`;
+        }
+
+        // Markers other features add, such as Backup to GitHub. Each ends
+        // in "_" like the ones above. A nicety: it never breaks a row.
+        try {
+            context = `${context}${this.contextMarkers?.(node) ?? ""}`;
+        }
+        catch (error) {
+            console.error("Magnus: could not work out a row's menu markers", error);
         }
 
         return context;
@@ -398,10 +466,22 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
 
         const buildUrl = this.getFullyQualifiedUrl(item.serverUrl, item.itemDescriptor.buildUri);
 
+        // Themes call this "Compile" rather than "Deploy" — the action is
+        // a synchronous LESS recompile of the theme's Styles/ folder, not
+        // a mobile-app push to a CDN. Switching the labels here keeps the
+        // command id stable while the user-visible language tracks the
+        // content type. The actionable result (responseMessage from the
+        // server) is independent of which verb we used to launch.
+        const isTheme = isThemeNodeUri(item.itemDescriptor.uri);
+        const title = isTheme
+            ? `Compiling ${item.itemDescriptor.displayName}`
+            : `Deploying ${item.itemDescriptor.displayName}`;
+        const failureFallback = isTheme ? "Compile failed." : "Deploy failed.";
+
         const options: vscode.ProgressOptions = {
             cancellable: false,
             location: vscode.ProgressLocation.Notification,
-            title: `Building ${item.itemDescriptor.displayName}`
+            title
         };
 
         vscode.window.withProgress(options, async progress => {
@@ -418,7 +498,7 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
                         message: "Complete"
                     });
 
-                    vscode.window.showErrorMessage(response.responseMessage || "Build failed.");
+                    vscode.window.showErrorMessage(response.responseMessage || failureFallback);
                 }
 
                 await new Promise(resolve => setTimeout(resolve, 2000));
@@ -801,6 +881,229 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
 
     // #endregion
 
+    // #region Pending changes support
+
+    /**
+     * The names a person sees from the server down to this resource, such as
+     * `/Mobile Applications/My App/Home.xaml`, or null when the tree has not
+     * loaded the item in this session.
+     */
+    public getDisplayPath(resource: vscode.Uri): string | null {
+        return this.displayPathOfNode(this.treeNodeTable[resource.toString()]);
+    }
+
+    /**
+     * The display path of a loaded node, or null when its chain of parents
+     * does not reach a server, so that a partial path is never mistaken for
+     * a place.
+     */
+    private displayPathOfNode(start: ITreeNode | undefined): string | null {
+        const names: string[] = [];
+        let node: ITreeNode | undefined = start;
+
+        for (let depth = 0; node && depth < 200; depth++) {
+            if (node.isServer) {
+                return `/${names.join("/")}`;
+            }
+
+            names.unshift(node.itemDescriptor.displayName);
+            node = this.parentItemLookup[node.resource.toString()];
+        }
+
+        return null;
+    }
+
+    private readonly learnedLocations = new vscode.EventEmitter<LearnedLocation[]>();
+
+    /**
+     * Fired when the tree loads file nodes, with each file's place. Pending
+     * changes remember these, so a file saved from a restored editor tab still
+     * has a place in the Servers list.
+     */
+    public readonly onDidLearnLocations: vscode.Event<LearnedLocation[]> = this.learnedLocations.event;
+
+    /** Report the places of the files just loaded under a node. A nicety only: it never fails a load. */
+    private noteLocations(parent: ITreeNode, children: ITreeNode[]): void {
+        try {
+            const parentPath = this.displayPathOfNode(parent);
+
+            if (parentPath === null) {
+                return;
+            }
+
+            const learned: LearnedLocation[] = [];
+
+            for (const child of children) {
+                const scheme = child.resource.scheme;
+
+                if (child.itemDescriptor.isFolder || !child.itemDescriptor.uri || (scheme !== customUriSchemeInsecure && scheme !== customUriSchemeSecure)) {
+                    continue;
+                }
+
+                learned.push({
+                    serverUrl: child.serverUrl,
+                    contentUrl: this.getWebUrlFromResource(child.resource),
+                    displayPath: `${parentPath === "/" ? "" : parentPath}/${child.itemDescriptor.displayName}`
+                });
+            }
+
+            if (learned.length > 0) {
+                this.learnedLocations.fire(learned);
+            }
+        }
+        catch (error) {
+            console.error("Magnus: could not note where files sit in the Servers list", error);
+        }
+    }
+
+    /**
+     * Lets pending changes decide what Open and Save mean for a file. With no
+     * gate, or when the gate declines, both go straight to the server.
+     */
+    public contentGate?: {
+        /** The held version to show in place of the server's, if any. */
+        read(resource: vscode.Uri, contentUrl: string): Promise<Uint8Array | null>;
+        /** True when the save was held and must not reach the server. */
+        write(resource: vscode.Uri, contentUrl: string, content: Uint8Array): Promise<boolean>;
+    };
+
+    /**
+     * Extra context value markers for a row, from another feature. Called
+     * while the row is drawn, so it must answer at once from memory.
+     */
+    public contextMarkers?: (node: ITreeNode) => string;
+
+    /** Draw rows again, for example after their menu markers changed. With no node, every row. */
+    public repaint(node?: ITreeNode): void {
+        this.didChangeTreeData.fire(node);
+    }
+
+    /**
+     * The display names from the level below the server down to a loaded
+     * node, or null when its chain of parents does not reach a server. Names
+     * can contain slashes, so they are kept apart rather than joined.
+     */
+    public getDisplaySegments(node: ITreeNode): string[] | null {
+        const names: string[] = [];
+        let current: ITreeNode | undefined = node;
+
+        for (let depth = 0; current && depth < 200; depth++) {
+            if (current.isServer) {
+                return names;
+            }
+
+            names.unshift(current.itemDescriptor.displayName);
+            current = this.parentItemLookup[current.resource.toString()];
+        }
+
+        return null;
+    }
+
+    /** Resources of the rows that are open: expanded by the person, or asked for their children since last collapsed. */
+    private readonly expandedRows = new Set<string>();
+
+    private readonly expansionChanged = new vscode.EventEmitter<void>();
+
+    /**
+     * Fired when a row in the Servers list is expanded or collapsed, or when
+     * an open row's children finish loading. Can come in bursts.
+     */
+    public readonly onDidChangeExpansion: vscode.Event<void> = this.expansionChanged.event;
+
+    /** Whether a row is open in the Servers list. */
+    public isExpanded(resource: vscode.Uri): boolean {
+        return this.expandedRows.has(resource.toString());
+    }
+
+    /**
+     * Every row the Servers list has loaded, keyed by `placeKey` (normalized
+     * server and display path), with true when the row is open.
+     */
+    public rowStates(): Map<string, boolean> {
+        const states = new Map<string, boolean>();
+
+        for (const node of Object.values(this.treeNodeTable)) {
+            const path = this.displayPathOfNode(node);
+
+            if (path !== null) {
+                states.set(placeKey(normalizeServer(node.serverUrl), path), this.isExpanded(node.resource));
+            }
+        }
+
+        return states;
+    }
+
+    private noteExpanded(element: ITreeNode | undefined, expanded: boolean): void {
+        if (!element) {
+            return;
+        }
+
+        const key = element.resource.toString();
+
+        if (this.expandedRows.has(key) === expanded) {
+            return;
+        }
+
+        if (expanded) {
+            this.expandedRows.add(key);
+        }
+        else {
+            this.expandedRows.delete(key);
+        }
+
+        this.fireExpansionChanged();
+    }
+
+    private fireExpansionChanged(): void {
+        try {
+            this.expansionChanged.fire();
+        }
+        catch (error) {
+            console.error("Magnus: could not report a change of open rows", error);
+        }
+    }
+
+    /**
+     * Expand the Servers list down to the item at a display path and select
+     * it. Each level is loaded through `getChildren`, which also records the
+     * parents that `reveal` needs. Returns the name that could not be found,
+     * or null when the item was revealed.
+     */
+    public async revealByDisplayPath(serverUrl: string, displayPath: string): Promise<string | null> {
+        const wanted = normalizeServer(serverUrl);
+        let node: ITreeNode | undefined = this.getServerNodes().find(each => normalizeServer(each.serverUrl) === wanted);
+
+        if (!node) {
+            return serverUrl.replace(/^[a-z]+:\/\//i, "");
+        }
+
+        let remaining = pathNames(displayPath);
+
+        while (remaining.length > 0) {
+            // Loading a level is not opening it: `reveal` below opens the rows.
+            const children: ITreeNode[] = await this.loadChildren(node);
+            const match = matchNextChild(children.map(child => child.itemDescriptor.displayName), remaining);
+
+            if (!match) {
+                return remaining[0];
+            }
+
+            node = children[match.index];
+            remaining = remaining.slice(match.used);
+        }
+
+        await this.treeView.reveal(node, { select: true, focus: true, expand: true });
+
+        return null;
+    }
+
+    /** Tell open editors that a file's content changed on the server. */
+    public notifyFileChanged(resource: vscode.Uri): void {
+        this.didChangeFile.fire([{ type: vscode.FileChangeType.Changed, uri: resource }]);
+    }
+
+    // #endregion
+
     // #region FileSystemProvider
 
     /** The event emitter for the onDidChangeFile event. */
@@ -838,13 +1141,18 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
     /** @inheritdoc */
     public async readFile(uri: vscode.Uri): Promise<Uint8Array> {
         const url = this.getWebUrlFromResource(uri);
+        const held = await this.contentGate?.read(uri, url);
 
-        return await this.api.getFileContent(url);
+        return held ?? await this.api.getFileContent(url);
     }
 
     /** @inheritdoc */
     public async writeFile(uri: vscode.Uri, content: Uint8Array, _options: { readonly create: boolean; readonly overwrite: boolean; }): Promise<void> {
         const url = this.getWebUrlFromResource(uri);
+
+        if (await this.contentGate?.write(uri, url, content)) {
+            return;
+        }
 
         await this.api.updateFileContent(url, content);
     }

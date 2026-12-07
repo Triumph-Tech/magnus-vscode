@@ -1,0 +1,326 @@
+/**
+ * Where each server's backup goes, and which items it covers.
+ *
+ * Kept in the shared store as `backup.json`, one entry per server:
+ *
+ *   { "version": 1, "servers": [ {
+ *       "serverUrl": "https://rock.example.org",
+ *       "owner": "example", "repo": "rock-backup", "branch": "main",
+ *       "baseFolder": "example.org",
+ *       "roots": [ { "displaySegments": ["Mobile Apps", "Main App"],
+ *                    "uri": "/api/TriumphTech/Magnus/GetTreeItems/mobileapps/app/3",
+ *                    "backedUpAt": "2026-12-04T10:00:00.000Z",
+ *                    "stamp": { "stamp": "2026-12-04T09:58:12Z", "itemCount": 1312 } } ] } ] }
+ *
+ * `stamp` is the server's change stamp for the item (`GetTreeStamp`), taken
+ * just before the listing of the last completed backup. The background check
+ * compares it with a fresh one to decide whether a backup is worth running.
+ * It is only a hint: a missing stamp means "not known", and a run follows.
+ *
+ * No GitHub token is ever kept here: VS Code holds the sign-in, and Magnus
+ * asks for it on every run. A root's `uri` is the descriptor URI the server
+ * sent for it, kept only as a hint to find the item again if it is renamed;
+ * the display names are what the backup follows.
+ */
+
+import type { IStampObservation } from "../../pollDecisions";
+import { normalizeServer } from "../itemUris";
+import { compareText, normalizeBaseFolder } from "./backupPaths";
+import type { IBackupTarget } from "./commitMessages";
+
+export const BACKUP_SETUP_VERSION = 1;
+export const BACKUP_SETUP_FILE = "backup.json";
+
+/** One item backed up, such as a mobile app. */
+export interface IBackupRoot {
+    /** Display names from the level below the server down to the item. */
+    displaySegments: string[];
+    /** The descriptor URI the server sent for the item, when known. */
+    uri: string | null;
+    /** When the item was last backed up from this computer, or null if never. */
+    backedUpAt: string | null;
+    /** The server's stamp for the item, taken before the last completed backup listed it. */
+    stamp?: IStampObservation;
+}
+
+function parseStamp(value: unknown): IStampObservation | undefined {
+    if (!value || typeof value !== "object") {
+        return undefined;
+    }
+
+    const raw = value as Record<string, unknown>;
+
+    if (typeof raw.itemCount !== "number" || !Number.isFinite(raw.itemCount)) {
+        return undefined;
+    }
+    if (raw.stamp !== null && typeof raw.stamp !== "string") {
+        return undefined;
+    }
+
+    return { stamp: raw.stamp, itemCount: raw.itemCount };
+}
+
+function rootJson(root: IBackupRoot): Record<string, unknown> {
+    const json: Record<string, unknown> = { displaySegments: [...root.displaySegments], uri: root.uri, backedUpAt: root.backedUpAt };
+
+    if (root.stamp) {
+        json.stamp = { stamp: root.stamp.stamp, itemCount: root.stamp.itemCount };
+    }
+    return json;
+}
+
+export interface IBackupServerSetup extends IBackupTarget {
+    /** The server as it appears in the Servers list. */
+    serverUrl: string;
+    roots: IBackupRoot[];
+}
+
+const LEADING_LABELS = ["rock", "admin", "staff", "www"];
+
+function isStringArray(value: unknown): value is string[] {
+    return Array.isArray(value) && value.every(v => typeof v === "string");
+}
+
+function parseRoot(value: unknown): IBackupRoot | null {
+    if (!value || typeof value !== "object") {
+        return null;
+    }
+
+    const raw = value as Record<string, unknown>;
+
+    if (!isStringArray(raw.displaySegments) || raw.displaySegments.length === 0) {
+        return null;
+    }
+
+    const root: IBackupRoot = {
+        displaySegments: [...raw.displaySegments],
+        uri: typeof raw.uri === "string" && raw.uri !== "" ? raw.uri : null,
+        backedUpAt: typeof raw.backedUpAt === "string" && raw.backedUpAt !== "" ? raw.backedUpAt : null
+    };
+    const stamp = parseStamp(raw.stamp);
+
+    if (stamp) {
+        root.stamp = stamp;
+    }
+    return root;
+}
+
+function parseServer(value: unknown): IBackupServerSetup | null {
+    if (!value || typeof value !== "object") {
+        return null;
+    }
+
+    const raw = value as Record<string, unknown>;
+    const text = (key: string): string | null => typeof raw[key] === "string" && (raw[key] as string).trim() !== "" ? (raw[key] as string).trim() : null;
+    const serverUrl = text("serverUrl");
+    const owner = text("owner");
+    const repo = text("repo");
+    const branch = text("branch");
+
+    if (!serverUrl || !owner || !repo || !branch) {
+        return null;
+    }
+
+    let baseFolder: string;
+
+    try {
+        baseFolder = normalizeBaseFolder(typeof raw.baseFolder === "string" ? raw.baseFolder : "");
+    }
+    catch {
+        return null;
+    }
+
+    const roots: IBackupRoot[] = [];
+
+    for (const each of Array.isArray(raw.roots) ? raw.roots : []) {
+        const root = parseRoot(each);
+
+        if (root && !roots.some(r => sameSegments(r.displaySegments, root.displaySegments))) {
+            roots.push(root);
+        }
+    }
+
+    return { serverUrl, owner, repo, branch, baseFolder, roots };
+}
+
+/**
+ * Read `backup.json`. `null` means the file does not exist. A damaged file or
+ * entry is skipped rather than failing, and a second entry for the same
+ * server is ignored.
+ */
+export function parseBackupSetups(text: string | null | undefined): IBackupServerSetup[] {
+    if (text === null || text === undefined || text.trim() === "") {
+        return [];
+    }
+
+    let value: unknown;
+
+    try {
+        value = JSON.parse(text);
+    }
+    catch {
+        return [];
+    }
+
+    const servers = value && typeof value === "object" ? (value as Record<string, unknown>).servers : undefined;
+    const result: IBackupServerSetup[] = [];
+
+    for (const each of Array.isArray(servers) ? servers : []) {
+        const setup = parseServer(each);
+
+        if (setup && !result.some(s => sameServer(s.serverUrl, setup.serverUrl))) {
+            result.push(setup);
+        }
+    }
+
+    return result;
+}
+
+/** The text of `backup.json`, servers in a stable order. */
+export function serializeBackupSetups(setups: readonly IBackupServerSetup[]): string {
+    const servers = [...setups]
+        .sort((a, b) => compareText(normalizeServer(a.serverUrl), normalizeServer(b.serverUrl)))
+        .map(s => ({
+            serverUrl: s.serverUrl,
+            owner: s.owner,
+            repo: s.repo,
+            branch: s.branch,
+            baseFolder: s.baseFolder,
+            roots: s.roots.map(rootJson)
+        }));
+
+    return `${JSON.stringify({ version: BACKUP_SETUP_VERSION, servers }, null, 2)}\n`;
+}
+
+export function sameServer(a: string, b: string): boolean {
+    return normalizeServer(a) === normalizeServer(b);
+}
+
+export function sameSegments(a: readonly string[], b: readonly string[]): boolean {
+    return a.length === b.length && a.every((s, i) => s === b[i]);
+}
+
+export function findSetup(setups: readonly IBackupServerSetup[], serverUrl: string): IBackupServerSetup | undefined {
+    return setups.find(s => sameServer(s.serverUrl, serverUrl));
+}
+
+/** The set-up root for a tree item: same display names, or else the same descriptor URI. */
+export function findRoot(setup: IBackupServerSetup | undefined, displaySegments: readonly string[] | null, uri: string | null | undefined): IBackupRoot | undefined {
+    if (!setup) {
+        return undefined;
+    }
+
+    return (displaySegments ? setup.roots.find(r => sameSegments(r.displaySegments, displaySegments)) : undefined)
+        ?? (uri ? setup.roots.find(r => r.uri !== null && r.uri === uri) : undefined);
+}
+
+/** The setups with one server's entry added or replaced. */
+export function withSetup(setups: readonly IBackupServerSetup[], setup: IBackupServerSetup): IBackupServerSetup[] {
+    return [...setups.filter(s => !sameServer(s.serverUrl, setup.serverUrl)), setup];
+}
+
+/** A server's setup with a root added, or its URI refreshed if already there. */
+export function withRoot(setup: IBackupServerSetup, displaySegments: readonly string[], uri: string | null): IBackupServerSetup {
+    const existing = findRoot(setup, displaySegments, null);
+
+    if (existing) {
+        return { ...setup, roots: setup.roots.map(r => (r === existing ? { ...r, uri: uri ?? r.uri } : r)) };
+    }
+
+    return { ...setup, roots: [...setup.roots, { displaySegments: [...displaySegments], uri, backedUpAt: null }] };
+}
+
+/** A server's setup without a root. Nothing in the repository is touched by this. */
+export function withoutRoot(setup: IBackupServerSetup, displaySegments: readonly string[]): IBackupServerSetup {
+    return { ...setup, roots: setup.roots.filter(r => !sameSegments(r.displaySegments, displaySegments)) };
+}
+
+/**
+ * Record a finished run: each root backed up gets the time and the stamp
+ * taken before it was listed, and a root found under a new name takes that
+ * name from now on. A root with no stamp this run keeps none, so the next
+ * background check looks again.
+ */
+export function withBackedUp(
+    setup: IBackupServerSetup,
+    done: readonly { previous: readonly string[]; current: readonly string[]; uri: string | null; stamp?: IStampObservation | null }[],
+    at: string
+): IBackupServerSetup {
+    const roots = setup.roots.map(root => {
+        const match = done.find(d => sameSegments(d.previous, root.displaySegments));
+
+        if (!match) {
+            return root;
+        }
+
+        const next: IBackupRoot = { displaySegments: [...match.current], uri: match.uri ?? root.uri, backedUpAt: at };
+
+        if (match.stamp) {
+            next.stamp = { stamp: match.stamp.stamp, itemCount: match.stamp.itemCount };
+        }
+        return next;
+    });
+
+    return { ...setup, roots };
+}
+
+/**
+ * The same items sent somewhere else. Every root counts as never backed up
+ * there, so the first run to the new place asks before committing.
+ */
+export function withTarget(setup: IBackupServerSetup, target: IBackupTarget): IBackupServerSetup {
+    return {
+        ...setup,
+        owner: target.owner,
+        repo: target.repo,
+        branch: target.branch,
+        baseFolder: normalizeBaseFolder(target.baseFolder),
+        roots: setup.roots.map(r => ({ displaySegments: [...r.displaySegments], uri: r.uri, backedUpAt: null }))
+    };
+}
+
+/**
+ * A folder name to suggest for a server: its host, without a leading
+ * `rock.`, `admin.`, `staff.` or `www.` label when a real domain remains.
+ * `https://rock.gracechurch.org` suggests `gracechurch.org`.
+ */
+export function suggestBaseFolder(serverUrl: string): string {
+    const authority = normalizeServer(serverUrl).replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
+    const labels = authority.split(".");
+    const rest = labels.slice(1).join(".");
+
+    const host = labels.length > 2 && LEADING_LABELS.includes(labels[0]) && rest.includes(".") ? rest : authority;
+
+    try {
+        return normalizeBaseFolder(host);
+    }
+    catch {
+        return "";
+    }
+}
+
+/**
+ * Read what a person typed as a repository: `owner/name`, optionally as a
+ * github.com address or ending in `.git`. Null when it is not one.
+ */
+export function parseRepositoryInput(text: string): { owner: string; repo: string } | null {
+    let value = text.trim();
+
+    value = value.replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, "").replace(/^git@github\.com:/i, "");
+    value = value.replace(/\/+$/, "").replace(/\.git$/i, "");
+
+    const match = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/.exec(value);
+
+    if (!match || match[2] === "." || match[2] === "..") {
+        return null;
+    }
+
+    return { owner: match[1], repo: match[2] };
+}
+
+/** The quiet period after a push before an automatic backup, from the setting. At least one minute. */
+export function quietPeriodMs(setting: unknown): number {
+    const minutes = typeof setting === "number" && Number.isFinite(setting) ? setting : 5;
+
+    return Math.max(1, minutes) * 60 * 1000;
+}

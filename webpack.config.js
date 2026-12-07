@@ -48,4 +48,19 @@ const config = {
     }
 };
 
-module.exports = config;
+/**
+ * The `magnus` command, shipped inside the extension. It has no dependency on
+ * VS Code, so it gets its own bundle that plain Node can run.
+ */
+const cliConfig = {
+    ...config,
+    entry: "./src/cli/index.ts",
+    output: {
+        path: path.resolve(__dirname, "dist"),
+        filename: "cli.js",
+        devtoolModuleFilenameTemplate: "../[resource-path]"
+    },
+    externals: {}
+};
+
+module.exports = [config, cliConfig];

@@ -12,6 +12,10 @@ Magnus allows you to directly edit content hosted in Rock. This is especially us
     <img width="799" src="docs/sample.png">
 </p>
 
+# Editing
+
+Right-click a Rock content node in the Magnus tree to edit it inline; changes save straight to the server through a virtual filesystem.
+
 # Getting Started
 
 To get started you’ll need to:

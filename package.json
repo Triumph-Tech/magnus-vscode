@@ -3,7 +3,7 @@
   "displayName": "Magnus",
   "publisher": "TriumphTech",
   "description": "Triumph Tech’s Magnus Editor is a full-featured remote editor for Rock RMS.",
-  "version": "1.0.2",
+  "version": "1.3.0",
   "license": "mit",
   "repository": {
     "type": "git",
@@ -27,7 +27,13 @@
     "onView:magnus-servers",
     "onFileSystem:ttmagnus",
     "onFileSystem:ttmagnuss",
-    "onCommand:magnus.addServer"
+    "onCommand:magnus.addServer",
+    "onCommand:magnus.openWalkthrough",
+    "onWalkthrough:magnus.gettingStarted",
+    "onCommand:magnus.backup.backUpNow",
+    "onCommand:magnus.backup.settings",
+    "onView:magnus-pending",
+    "onStartupFinished"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -60,7 +66,7 @@
       },
       {
         "command": "magnus.buildUrl",
-        "title": "Build",
+        "title": "Deploy",
         "category": "Magnus"
       },
       {
@@ -112,8 +118,129 @@
         "command": "magnus.remoteEdit",
         "title": "Edit on Web",
         "category": "Magnus"
+      },
+      {
+        "command": "magnusLocal.reauthenticateServer",
+        "title": "Re-authenticate Server…",
+        "category": "Magnus",
+        "icon": "$(key)"
+      },
+      {
+        "command": "magnus.openWalkthrough",
+        "title": "Open Getting Started",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.refresh",
+        "title": "Refresh Pending Changes",
+        "category": "Magnus",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "magnus.pending.openDiff",
+        "title": "Review Pending Change",
+        "category": "Magnus",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "magnus.pending.push",
+        "title": "Push to Server (Make It Live)",
+        "category": "Magnus",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "magnus.pending.discard",
+        "title": "Discard (Throw Away This Change)",
+        "category": "Magnus",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "magnus.pending.setMode",
+        "title": "Switch Between Review and Direct Mode",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.showCliSetup",
+        "title": "Set Up AI Agents",
+        "category": "Magnus",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "magnus.pending.copyAssistantInstructions",
+        "title": "Copy Instructions for My AI Agent",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.reviewActiveFile",
+        "title": "Pending Change Waiting: Review",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.pushAnyway",
+        "title": "Push Mine Anyway",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.discardMine",
+        "title": "Discard Mine",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.seeServerChanges",
+        "title": "See What Changed on the Server",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.closeReview",
+        "title": "Close the Review and Go Back to the File",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.openAssistantFolder",
+        "title": "Open a Place to Work with an AI Agent",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.addInstructionsToFolder",
+        "title": "Add Magnus Instructions to This Folder",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.showInServers",
+        "title": "Show in Servers List",
+        "category": "Magnus",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "magnus.backup.backUpItem",
+        "title": "Back Up to GitHub",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.backup.backUpNow",
+        "title": "Back Up Now",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.backup.settings",
+        "title": "Change Where Backups Go",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.backup.stopItem",
+        "title": "Stop Backing Up This Item",
+        "category": "Magnus"
       }
     ],
+    "icons": {
+      "magnus-logo": {
+        "description": "The Magnus logo",
+        "default": {
+          "fontPath": "resources/magnus-icons.woff",
+          "fontCharacter": "\\E001"
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {
@@ -128,12 +255,20 @@
         {
           "id": "magnus-servers",
           "name": "Servers",
-          "type": "tree"
+          "type": "tree",
+          "initialSize": 20
+        },
+        {
+          "id": "magnus-pending",
+          "name": "Pending",
+          "type": "tree",
+          "initialSize": 10
         },
         {
           "id": "magnus-about",
           "name": "Help and Documentation",
-          "type": "webview"
+          "type": "webview",
+          "initialSize": 1
         }
       ]
     },
@@ -142,6 +277,16 @@
         "view": "magnus-servers",
         "contents": "You don't have any saved servers.\n[Add Server](command:magnus.addServer)",
         "when": "magnus:noServers"
+      },
+      {
+        "view": "magnus-pending",
+        "contents": "Nothing is waiting for your review.\nIn Review mode, saving a file holds it here. Nothing goes live until you click Push.\nWhen an AI agent suggests a change to your Rock content, it shows up here first. Nothing goes live until you approve it.\n[Set Up AI Agents](command:magnus.pending.showCliSetup)\n[Open a Place to Work with an AI Agent](command:magnus.pending.openAssistantFolder)",
+        "when": "magnus:noPending && !magnus:assistantsReady"
+      },
+      {
+        "view": "magnus-pending",
+        "contents": "Nothing is waiting for your review.\nIn Review mode, saving a file holds it here. Nothing goes live until you click Push.\nAI agents are set up. When one suggests a change, it shows up here, and nothing goes live until you click Push.\n[Add Magnus Instructions to This Folder](command:magnus.pending.addInstructionsToFolder)\n[Open a Place to Work with an AI Agent](command:magnus.pending.openAssistantFolder)\n[Copy Instructions for My AI Agent](command:magnus.pending.copyAssistantInstructions)",
+        "when": "magnus:noPending && magnus:assistantsReady"
       }
     ],
     "menus": {
@@ -197,6 +342,54 @@
         {
           "command": "magnus.remoteEdit",
           "when": "false"
+        },
+        {
+          "command": "magnus.pending.openDiff",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.push",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.discard",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.reviewActiveFile",
+          "when": "magnus:activeFileHasPending"
+        },
+        {
+          "command": "magnus.pending.pushAnyway",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.discardMine",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.seeServerChanges",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.closeReview",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.showInServers",
+          "when": "resourceScheme =~ /^magnus-(pending|live|base)$/"
+        },
+        {
+          "command": "magnus.pending.addInstructionsToFolder",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "magnus.backup.backUpItem",
+          "when": "false"
+        },
+        {
+          "command": "magnus.backup.stopItem",
+          "when": "false"
         }
       ],
       "view/title": [
@@ -204,6 +397,16 @@
           "command": "magnus.addServer",
           "group": "navigation",
           "when": "view == magnus-servers"
+        },
+        {
+          "command": "magnus.pending.refresh",
+          "group": "navigation@2",
+          "when": "view == magnus-pending"
+        },
+        {
+          "command": "magnus.pending.showCliSetup",
+          "group": "navigation@1",
+          "when": "view == magnus-pending"
         }
       ],
       "view/item/context": [
@@ -225,7 +428,13 @@
         {
           "command": "magnus.buildUrl",
           "group": "section2",
-          "when": "view == magnus-servers && viewItem =~ /_canBuild_/"
+          "when": "view == magnus-servers && viewItem =~ /_canBuild_/ && !(viewItem =~ /_isTheme_/)"
+        },
+        {
+          "command": "magnus.buildUrl",
+          "group": "section2",
+          "title": "Compile Theme",
+          "when": "view == magnus-servers && viewItem =~ /_canBuild_/ && viewItem =~ /_isTheme_/"
         },
         {
           "command": "magnus.newFile",
@@ -268,6 +477,11 @@
           "when": "view == magnus-servers && viewItem =~ /^folder_/"
         },
         {
+          "command": "magnusLocal.reauthenticateServer",
+          "group": "section8",
+          "when": "view == magnus-servers && viewItem =~ /^server_/"
+        },
+        {
           "command": "magnus.removeServer",
           "group": "section9",
           "when": "view == magnus-servers && viewItem =~ /^server_/"
@@ -276,23 +490,200 @@
           "command": "magnus.deleteUrl",
           "group": "section9",
           "when": "view == magnus-servers && viewItem =~ /_canDelete_/"
+        },
+        {
+          "command": "magnus.pending.showInServers",
+          "group": "inline@0",
+          "when": "view == magnus-pending && viewItem == pendingChange"
+        },
+        {
+          "command": "magnus.pending.push",
+          "group": "inline@1",
+          "when": "view == magnus-pending && viewItem =~ /^pending(Change|Group)$/"
+        },
+        {
+          "command": "magnus.pending.discard",
+          "group": "inline@2",
+          "when": "view == magnus-pending && viewItem =~ /^pending(Change|Group)$/"
+        },
+        {
+          "command": "magnus.pending.openDiff",
+          "group": "1_review@1",
+          "when": "view == magnus-pending && viewItem == pendingChange"
+        },
+        {
+          "command": "magnus.pending.showInServers",
+          "group": "1_review@2",
+          "when": "view == magnus-pending && viewItem == pendingChange"
+        },
+        {
+          "command": "magnus.pending.push",
+          "group": "2_act@1",
+          "when": "view == magnus-pending"
+        },
+        {
+          "command": "magnus.pending.discard",
+          "group": "2_act@2",
+          "when": "view == magnus-pending"
+        },
+        {
+          "command": "magnus.pending.setMode",
+          "group": "3_mode@1",
+          "when": "view == magnus-pending && viewItem == pendingServer"
+        },
+        {
+          "command": "magnus.backup.backUpItem",
+          "group": "section7@1",
+          "when": "view == magnus-servers && viewItem =~ /_canBackUp_/ && !(viewItem =~ /_isBackedUp_/)"
+        },
+        {
+          "command": "magnus.backup.backUpNow",
+          "group": "section7@1",
+          "when": "view == magnus-servers && viewItem =~ /_isBackedUp_/"
+        },
+        {
+          "command": "magnus.backup.stopItem",
+          "group": "section7@2",
+          "when": "view == magnus-servers && viewItem =~ /_isBackedUp_/"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "magnus.pending.push",
+          "group": "navigation@8",
+          "when": "resourceScheme == magnus-pending && !magnus:reviewStale"
+        },
+        {
+          "command": "magnus.pending.pushAnyway",
+          "group": "navigation@6",
+          "when": "magnus:reviewStale"
+        },
+        {
+          "command": "magnus.pending.discardMine",
+          "group": "navigation@7",
+          "when": "magnus:reviewStale"
+        },
+        {
+          "command": "magnus.pending.seeServerChanges",
+          "group": "0_magnus@1",
+          "when": "magnus:reviewStaleHasBase"
+        },
+        {
+          "command": "magnus.pending.showInServers",
+          "group": "0_magnus@2",
+          "when": "resourceScheme =~ /^magnus-(pending|live|base)$/"
+        },
+        {
+          "command": "magnus.pending.reviewActiveFile",
+          "group": "navigation@0",
+          "when": "resourceScheme =~ /^ttmagnuss?$/ && !isInDiffEditor && magnus:activeFileHasPending"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "magnus.pending.reviewActiveFile",
+          "group": "0_magnus@0",
+          "when": "resourceScheme =~ /^ttmagnuss?$/ && !isInDiffEditor && magnus:activeFileHasPending"
         }
       ]
-    }
+    },
+    "keybindings": [
+      {
+        "command": "magnus.pending.push",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "editorTextFocus && !isInDiffEditor && resourceScheme =~ /^ttmagnuss?$/ && magnus:activeFileHasPending && editorLangId != sql && !suggestWidgetVisible"
+      },
+      {
+        "command": "magnus.pending.push",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "editorTextFocus && isInDiffEditor && resourceScheme =~ /^magnus-(pending|live|base)$/ && editorLangId != sql && !suggestWidgetVisible"
+      },
+      {
+        "command": "magnus.pending.reviewActiveFile",
+        "key": "ctrl+shift+enter",
+        "mac": "cmd+shift+enter",
+        "when": "editorTextFocus && !isInDiffEditor && resourceScheme =~ /^ttmagnuss?$/ && magnus:activeFileHasPending && editorLangId != sql && !suggestWidgetVisible"
+      },
+      {
+        "command": "magnus.pending.closeReview",
+        "key": "escape",
+        "when": "editorTextFocus && isInDiffEditor && resourceScheme =~ /^magnus-(pending|live|base)$/ && !findWidgetVisible && !suggestWidgetVisible && !renameInputVisible && !inSnippetMode && !parameterHintsVisible && !editorHasMultipleSelections && !editorHasSelection && !inlineSuggestionVisible && !referenceSearchVisible && !markersNavigationVisible && !notificationToastsVisible && !vim.active"
+      }
+    ],
+    "configuration": {
+      "title": "Magnus",
+      "properties": {
+        "magnus.backup.quietMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "After you push a change to a server that is backed up to GitHub, Magnus waits this many minutes without another push, then backs that server up. The shortest wait is 1 minute."
+        },
+        "magnus.backup.checkMinutes": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "description": "While VS Code is open, Magnus checks this often whether anything you back up to GitHub changed on the server, and backs up those changes. Each check is one small request per item, and files are read only when they changed. The shortest time between checks is 5 minutes. Set it to 0 to turn the regular check off; Magnus still checks once after it connects to a server."
+        }
+      }
+    },
+    "walkthroughs": [
+      {
+        "id": "magnus.gettingStarted",
+        "title": "Get Started with Magnus",
+        "description": "Connect to your Rock RMS server and start editing.",
+        "steps": [
+          {
+            "id": "magnus.addServer",
+            "title": "Add your first server",
+            "description": "Add a Rock RMS server. You'll need its URL, a username, and a password.\n\nAfter connecting, update the Magnus plugin settings on your server to choose which content types appear in the tree.\n[Add Server](command:magnus.addServer)",
+            "media": {
+              "markdown": "resources/walkthrough/sidebar.md"
+            },
+            "completionEvents": [
+              "onCommand:magnus.addServer",
+              "onContext:!magnus:noServers"
+            ]
+          },
+          {
+            "id": "magnus.exploreTree",
+            "title": "Explore the server tree",
+            "description": "Open the **Magnus** icon in the activity bar. Your server appears as a folder tree of editable entities: Mobile Apps, AI Skills, Website Themes, Persisted Datasets, Lava Shortcodes, and more.\n[Show Magnus view](command:workbench.view.extension.magnus)",
+            "media": {
+              "markdown": "resources/walkthrough/sidebar.md"
+            },
+            "completionEvents": [
+              "onCommand:workbench.view.extension.magnus"
+            ]
+          },
+          {
+            "id": "magnus.editInCloud",
+            "title": "Edit files",
+            "description": "Click any file in the **Magnus** view to open it. Magnus streams the file from the server; saving writes it straight back. Nothing is stored on disk and there is no sync step.",
+            "media": {
+              "markdown": "resources/walkthrough/sidebar.md"
+            }
+          }
+        ]
+      }
+    ]
   },
   "scripts": {
     "vscode:prepublish": "webpack --mode production",
     "build": "webpack --mode development",
     "watch": "tsc -p ./ --watch",
-    "package": "vsce package",
-    "pretest": "npm run build && npm run lint",
+    "package": "vsce package --out ..",
     "lint": "eslint src --ext ts",
-    "test": "node ./out/test/runTest.js"
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:integration": "npm run build && npm run lint && node ./out/test/runTest.js"
   },
   "devDependencies": {
     "@types/glob": "^7.2.0",
     "@types/mocha": "^9.1.1",
-    "@types/node": "16.x",
+    "@types/node": "^18.19.130",
     "@types/vscode": "^1.69.0",
     "@typescript-eslint/eslint-plugin": "^5.31.0",
     "@typescript-eslint/parser": "^5.31.0",
@@ -303,6 +694,7 @@
     "node-loader": "^2.0.0",
     "ts-loader": "^9.3.1",
     "typescript": "^4.7.4",
+    "vitest": "^1.6.1",
     "vsce": "^2.11.0",
     "webpack": "^5.74.0",
     "webpack-cli": "^4.10.0"

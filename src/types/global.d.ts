@@ -63,6 +63,68 @@ declare global {
         copyValue?: string | null;
     };
 
+    /**
+     * One entry in a flat tree response from the server. Carries every
+     * IItemDescriptor field plus a `parentUri` link so the client can
+     * reconstruct the hierarchy without walking the tree level-by-level.
+     *
+     * `parentUri` is null/empty for items that are direct children of the
+     * subtree root (the root itself is not included in the response).
+     */
+    export type IFlatTreeItem = IItemDescriptor & {
+        /**
+         * URI of the parent folder for this item, or null for items at the
+         * subtree root. Used by the client to group siblings and assemble
+         * relative paths.
+         */
+        parentUri?: string | null;
+
+        /**
+         * Lowercase hex sha256 of the item's content, present only when the
+         * request asked for hashes and the server could read the item. Absent
+         * means "not known", never "unchanged".
+         */
+        hash?: string | null;
+
+        /**
+         * When the item's content last changed, ISO 8601 UTC, or absent if the
+         * server has no meaningful timestamp for it. Decides where to look;
+         * never the answer on its own.
+         */
+        modifiedDateTime?: string | null;
+    };
+
+    /**
+     * The aggregate change token for one subtree, from `GetTreeStamp`.
+     */
+    export type ITreeStampResult = {
+        /** Most recent modification time under the subtree, ISO 8601, or null. */
+        stamp?: string | null;
+
+        /** Number of items under the subtree, unfiltered by permissions. */
+        itemCount?: number | null;
+    };
+
+    /**
+     * A flat-tree response, plus whether it is the whole subtree.
+     *
+     * `complete: false` means the server left something out: a cap, a cycle, or
+     * a branch it could not enumerate. Such a response may be used to add and
+     * update items, and must NEVER be used to compute removals, because an
+     * omission and a deletion are indistinguishable once it arrives here.
+     */
+    export type IFlatTreeResult = {
+        items: IFlatTreeItem[];
+
+        complete: boolean;
+
+        /**
+         * Server-supplied diagnostic token (`item-cap`, `depth-cap`,
+         * `branch-error`). For display and logging only; never branch on it.
+         */
+        incompleteReason?: string | null;
+    };
+
     export type ITreeNode = {
         serverUrl: string;
 
