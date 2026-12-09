@@ -4,6 +4,9 @@ import { AddressInfo } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { MCP_INSTRUCTIONS } from "../cli/help";
+import { magnusMcpTools } from "../cli/mcpTools";
+import { McpTool, McpToolResult } from "../core/mcpProtocol";
 import { CliIo, run } from "../cli/run";
 import { fingerprint } from "../core/pendingDecisions";
 import { PendingStore } from "../core/pendingStore";
@@ -348,6 +351,35 @@ describe("magnus mode", () => {
         }]);
     });
 
+    it("remembers what a direct write replaced, without changing what it prints", async () => {
+        await store.setMode(serverUrl, "direct");
+
+        const io = makeIo(piped("direct write"));
+
+        expect(await run(["propose", HOME_PATH, "-m", "quick fix"], io)).toBe(0);
+        expect(io.stdout).toBe(`Written live to ${HOME_PATH} (direct mode is on for ${serverUrl}).\n`);
+
+        const records = await store.listUndo(new Date("2026-12-04T19:00:00.000Z"));
+
+        expect(records).toHaveLength(1);
+        expect(records[0]).toMatchObject({
+            source: "cli",
+            serverUrl,
+            contentUrl: `${serverUrl}${CONTENT_ROUTE}`,
+            displayPath: HOME_PATH,
+            previousSha256: fingerprint(Buffer.from("<StackLayout>old</StackLayout>")),
+            writtenSha256: fingerprint(Buffer.from("direct write")),
+            note: "quick fix"
+        });
+    });
+
+    it("remembers nothing when a direct write changes nothing", async () => {
+        await store.setMode(serverUrl, "direct");
+
+        expect(await run(["propose", HOME_PATH], makeIo(piped("<StackLayout>old</StackLayout>")))).toBe(0);
+        expect(await store.listUndo(new Date("2026-12-04T19:00:00.000Z"))).toEqual([]);
+    });
+
     it("returns to review mode without a prompt", async () => {
         await store.setMode(serverUrl, "direct");
 
@@ -446,5 +478,90 @@ describe("sessions", () => {
             expect(await run([command, HOME_PATH], makeIo())).toBe(2);
         }
         expect(writes).toBe(0);
+    });
+});
+
+describe("bare magnus", () => {
+    it("prints help that points AI agents at magnus help agents", async () => {
+        const io = makeIo();
+
+        expect(await run([], io)).toBe(0);
+        expect(io.stdout).toContain("magnus help agents");
+        expect(io.stdout).toContain("magnus mcp");
+    });
+});
+
+describe("magnus mcp tools", () => {
+    const tools = (): Map<string, McpTool> => new Map(magnusMcpTools({ store, cwd: work, now: () => new Date("2026-12-04T19:00:00.000Z") }).map(t => [t.name, t]));
+    const call = (name: string, args: Record<string, unknown> = {}): Promise<McpToolResult> => tools().get(name)!.call(args);
+
+    it("lists servers with their mode", async () => {
+        const result = await call("magnus_list_servers");
+
+        expect(result.isError).toBeFalsy();
+        expect(JSON.parse(result.text)).toEqual([{ server: serverUrl, mode: "propose" }]);
+    });
+
+    it("lists and reads by display path", async () => {
+        expect(JSON.parse((await call("magnus_list", { path: "/Mobile Applications/My App" })).text))
+            .toEqual([{ name: "Home.xaml", path: HOME_PATH, isFolder: false }]);
+        expect((await call("magnus_read", { path: HOME_PATH })).text).toBe("<StackLayout>old</StackLayout>");
+    });
+
+    it("holds a replace as a pending change, says so, and leaves the server alone", async () => {
+        const result = await call("magnus_replace", { path: HOME_PATH, edits: [{ old: "old", new: "new" }], note: "Renamed" });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.text).toContain("Nothing has changed on the server");
+        expect(writes).toBe(0);
+
+        const pending = JSON.parse((await call("magnus_pending")).text);
+
+        expect(pending).toHaveLength(1);
+        expect(pending[0]).toMatchObject({ path: HOME_PATH, note: "Renamed" });
+
+        const read = await call("magnus_read", { path: HOME_PATH });
+
+        expect(read.text).toContain("<StackLayout>old</StackLayout>");
+        expect(read.text).toContain("a pending change is waiting");
+        expect((await call("magnus_read", { path: HOME_PATH, pending: true })).text).toBe("<StackLayout>new</StackLayout>");
+    });
+
+    it("says the change went live when the server is in Direct mode", async () => {
+        await store.setMode(serverUrl, "direct");
+
+        const result = await call("magnus_propose", { path: HOME_PATH, content: "<StackLayout>whole</StackLayout>", note: "Rebuilt" });
+
+        expect(result.text).toContain("Written live");
+        expect(live).toBe("<StackLayout>whole</StackLayout>");
+    });
+
+    it("returns failures as tool errors with the command's own message", async () => {
+        const ambiguous = await call("magnus_replace", { path: HOME_PATH, edits: [{ old: "zzz", new: "y" }], note: "x" });
+
+        expect(ambiguous.isError).toBe(true);
+        expect(writes).toBe(0);
+        expect((await call("magnus_replace", { path: HOME_PATH, edits: [{ old: "old", new: "y" }] })).isError).toBe(true);
+        expect((await call("magnus_propose", { path: HOME_PATH, content: "", note: "x" })).text).toContain("empty");
+
+        await store.removeSession(serverUrl);
+
+        const signedOut = await call("magnus_list");
+
+        expect(signedOut.isError).toBe(true);
+        expect(signedOut.text).toContain("Open VS Code");
+    });
+
+    it("never treats a path as an option", async () => {
+        const result = await call("magnus_read", { path: "-p" });
+
+        expect(result.isError).toBe(true);
+        expect(result.text).not.toContain("Unknown option");
+    });
+
+    it("gives agents the rules in the instructions", () => {
+        expect(MCP_INSTRUCTIONS).toContain("pending change");
+        expect(MCP_INSTRUCTIONS).toContain("Never edit local copies");
+        expect(MCP_INSTRUCTIONS.toLowerCase()).not.toContain("assistant");
     });
 });

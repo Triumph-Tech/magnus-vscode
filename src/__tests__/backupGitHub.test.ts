@@ -650,8 +650,8 @@ describe("runBackup", () => {
         const head = fake.head();
 
         expect(head.author).toEqual(MAGNUS_IDENTITY);
-        expect(head.committer).toEqual(DEVELOPER);
-        expect(head.message.split("\n")[0]).toBe("Magnus initial backup: App - Jays Junkyard (rock.example.org), 2 files");
+        expect(head.committer).toEqual(MAGNUS_IDENTITY);
+        expect(head.message.split("\n")[0]).toBe("Magnus initial backup: App - Jays Junkyard (example.org), 2 files");
         expect(result.outcome === "committed" && result.commits.map(c => [c.kind, c.added])).toEqual([["catch-up", 2]]);
     });
 
@@ -677,7 +677,7 @@ describe("runBackup", () => {
 
         expect(result.outcome === "committed" && result.commits.map(c => [c.kind, c.changed])).toEqual([["catch-up", 1]]);
         expect(fake.files().get(`${BASE}/${APP_PATH}/Pages/Home/Content.xaml`)).toBe("<Home v2 />");
-        expect(fake.head().message.split("\n")[0]).toBe("Magnus catch-up: App - Jays Junkyard (rock.example.org), 1 changed");
+        expect(fake.head().message.split("\n")[0]).toBe("Magnus catch-up: App - Jays Junkyard (example.org), 1 changed");
     });
 
     it("removes a file gone from the server only when the manifest lists it and it is in scope", async () => {
@@ -763,18 +763,20 @@ describe("runBackup", () => {
         const catchUp = fake.head();
         const developer = fake.commits.get(catchUp.parents[0])!;
 
-        expect(developer.author).toEqual(DEVELOPER);
-        expect(developer.committer).toEqual(DEVELOPER);
+        expect(developer.author).toEqual(MAGNUS_IDENTITY);
+        expect(developer.committer).toEqual(MAGNUS_IDENTITY);
         expect(developer.message).toBe([
-            "Magnus push: rock.example.org App - Jays Junkyard, 1 page (1 file)",
+            "Magnus push: Fix the header spacing (example.org)",
             "",
             `${APP_PATH}/Pages/Home`,
             "- changed: Content.xaml (Fix the header spacing)",
+            "",
+            `Co-authored-by: ${DEVELOPER.name} <${DEVELOPER.email}>`,
             ""
         ].join("\n"));
         expect(catchUp.author).toEqual(MAGNUS_IDENTITY);
-        expect(catchUp.committer).toEqual(DEVELOPER);
-        expect(catchUp.message.split("\n")[0]).toBe("Magnus catch-up: App - Jays Junkyard (rock.example.org), 1 changed, 1 added");
+        expect(catchUp.committer).toEqual(MAGNUS_IDENTITY);
+        expect(catchUp.message.split("\n")[0]).toBe("Magnus catch-up: App - Jays Junkyard (example.org), 1 changed, 1 added");
 
         // The developer commit holds only the developer's change, and a
         // manifest that matches its own tree.
@@ -798,7 +800,8 @@ describe("runBackup", () => {
         const result = await runBackup(backup({ journal: [journalFor("home", "<Home mine />")] }).input);
 
         expect(result.outcome === "committed" && result.commits.map(c => c.kind)).toEqual(["developer"]);
-        expect(fake.head().author).toEqual(DEVELOPER);
+        expect(fake.head().author).toEqual(MAGNUS_IDENTITY);
+        expect(fake.head().message).toContain(`Co-authored-by: ${DEVELOPER.name} <${DEVELOPER.email}>`);
     });
 
     it("plans again and retries when the branch moves meanwhile", async () => {

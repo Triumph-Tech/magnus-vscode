@@ -1,5 +1,7 @@
 export const USAGE = `magnus: read Rock content and propose changes to it
 
+AI agents: run "magnus help agents" first and follow what it says.
+
   magnus servers                      Servers signed in through VS Code
   magnus ls [path]                    List what is under a path
   magnus cat <path>                   Print a file's live content
@@ -14,6 +16,8 @@ export const USAGE = `magnus: read Rock content and propose changes to it
   magnus pending show <id>            Print a pending change's content
   magnus pending discard <id>         Withdraw a pending change
   magnus mode [review|direct]         Show or change a server's mode
+  magnus mcp                          Serve these commands to AI agents over the
+                                      Model Context Protocol (stdio)
   magnus help agents                  Guidance for AI agents
 
 Options: -s <server> picks a server, -j prints JSON.
@@ -32,6 +36,9 @@ Magnus gives you the files on a Rock RMS server: mobile, web and TV app
 templates, themes and similar. Read and change them only through magnus, never
 through files on disk. Content on the server is live, so you do not write to
 it. You propose, and a person reviews and pushes in VS Code.
+
+If your tools already include magnus_list, magnus_read and magnus_replace,
+use those. They work like the commands below and follow the same rules.
 
 1. Find the file.
      magnus ls -j "/Mobile Applications/My App/Pages"
@@ -89,4 +96,23 @@ Rules
   expand the server in the Magnus sidebar.
 - If the server is in direct mode, replace and propose write at once and say
   so. Only the person can turn that mode on.
+`;
+
+/**
+ * The short rules an AI agent gets when it connects through `magnus mcp`.
+ * The same rules as AGENT_GUIDE, written for tools instead of commands.
+ */
+export const MCP_INSTRUCTIONS = `Magnus gives you the files on a Rock RMS server: mobile, web and TV app templates, themes and similar. Read and change them only through these tools, never through files on disk.
+
+1. Find the file with magnus_list, starting at "/". Use each entry's path exactly.
+2. Read it with magnus_read. If a pending change is waiting for it, read that version with pending set to true: magnus_replace starts from it.
+3. Change it with magnus_replace and a one line note saying what changed. Use magnus_propose only for a large rewrite, and send the complete file.
+4. Tell the person the change is waiting for their review in the Magnus Pending panel in VS Code.
+
+Rules
+- In Review mode, the default, a change is held as a pending change. Nothing is live until a person reviews and pushes it in VS Code. In Direct mode a change goes live at once. Every result says which happened.
+- Never edit local copies of server files, even when the folder you work in has files with the same names. They can be out of date.
+- Keep the file's exact structure and whitespace apart from your change. The bytes you send are the bytes that will be compiled and rendered.
+- You can only change files that already exist. There is no tool to push, delete or sign in. Do not call the Rock server yourself to get around this.
+- If a tool says no server is signed in, ask the person to open VS Code and connect to the server in Magnus.
 `;

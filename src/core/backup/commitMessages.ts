@@ -52,6 +52,10 @@ export interface IDeveloperCommitInput {
     scope: string;
     files: readonly ICommitFileLine[];
     units?: ICommitUnits;
+    /** The items this run covers. The subject names only the ones the pushed files belong to. */
+    scopes?: readonly ICommitScope[];
+    /** The developer who pushed. Magnus is the author; the developer is named as co-author. */
+    pushedBy?: { name: string; email: string };
 }
 
 /** One backed-up item, such as a mobile app, as a commit subject names it. */
@@ -193,10 +197,17 @@ function withBody(subject: string, files: readonly ICommitFileLine[]): string {
     return body === "" ? `${subject}\n` : `${subject}\n\n${body}\n`;
 }
 
-/** The developer commit: what this developer pushed to the server. */
+/**
+ * The developer commit: what this developer pushed to the server. The subject
+ * names the items the pushed files belong to, not everything that is backed up:
+ *
+ *   Magnus push: Rock Community (example.org), 2 pages
+ *   Magnus push: Fix the header spacing (example.org)
+ *
+ * The second form is one change that carries a note.
+ */
 export function developerCommitMessage(input: IDeveloperCommitInput): string {
-    const fileCount = plural(input.files.length, "file", "files");
-    let suffix = `, ${fileCount}`;
+    let amount = plural(input.files.length, "file", "files");
 
     if (input.units) {
         const keys = new Set<string>();
@@ -210,11 +221,25 @@ export function developerCommitMessage(input: IDeveloperCommitInput): string {
         }
 
         if (keys.size > 0) {
-            suffix = `, ${plural(keys.size, input.units.singular, input.units.plural)} (${fileCount})`;
+            amount = plural(keys.size, input.units.singular, input.units.plural);
         }
     }
 
-    return withBody(fitSubject(`Magnus push: ${input.host}`, oneLine(input.scope), suffix), input.files);
+    const names = touchedScopes(input.files, input.scopes ?? []).map(scope => oneLine(scope.name)).filter(name => name !== "");
+    const label = names.length === 0
+        ? oneLine(input.scope)
+        : names.length === 1 ? names[0] : `${names[0]} and ${names.length - 1} more`;
+
+    // One change with a note: the note says more than a count would.
+    const note = input.files.length === 1 ? oneLine(input.files[0].note ?? "") : "";
+    const subject = note !== ""
+        ? fitSubject("Magnus push:", note, ` (${input.host})`)
+        : fitSubject("Magnus push:", label, ` (${input.host}), ${amount}`);
+    const message = withBody(subject, input.files);
+
+    return input.pushedBy
+        ? `${message}\nCo-authored-by: ${oneLine(input.pushedBy.name)} <${input.pushedBy.email.trim()}>\n`
+        : message;
 }
 
 /** The scopes that hold at least one of the files, each file counted under its deepest scope. */

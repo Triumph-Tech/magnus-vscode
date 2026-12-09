@@ -18,8 +18,6 @@ import type { IBackupConflict, IBackupPlan } from "./backupPlan";
 
 export const DEFAULT_CHECK_MINUTES = 30;
 export const MIN_CHECK_MINUTES = 5;
-/** Background runs that fail in a row before the periodic check stops for that server. */
-export const MAX_BACKGROUND_FAILURES = 3;
 /** How long after a server's session appears the first check runs. */
 export const START_CHECK_DELAY_MS = 20 * 1000;
 /** A lock never claims more than this, whatever the interval. */
@@ -61,24 +59,45 @@ export function itemNeedsRun(stored: IStampObservation | null | undefined, answe
     return classifyStampChange(stored, answer.stamp) !== "unchanged";
 }
 
-/** One server's background state in this window. */
+/**
+ * How long the background check waits after failures in a row: the normal
+ * interval after the first, doubling with each further failure, up to this.
+ * A longer interval from the setting is never shortened.
+ */
+export const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
+/** A failure streak is mentioned only after at least this many failures in a row... */
+export const TELL_AFTER_FAILURES = 3;
+/** ...spanning at least this long, so a short trip off the network stays quiet. */
+export const TELL_AFTER_MS = 15 * 60 * 1000;
+/** A person counts as using Magnus for this long after their last Magnus action. */
+export const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
+/** While a streak lasts, a Magnus action retries the check at most this often. */
+export const ACTIVITY_RETRY_GAP_MS = 5 * 60 * 1000;
+
+/**
+ * One server's background state in this window. A failed check never stops
+ * the checks; it only pushes the next one back.
+ */
 export interface IWatchState {
-    /** Background runs that failed in a row. */
+    /** Background checks that failed in a row. */
     failures: number;
-    /** No background run before this time (milliseconds since the epoch). */
+    /** No background check before this time (milliseconds since the epoch). */
     retryAt: number;
-    /** The periodic check gave up after repeated failures. */
-    stopped: boolean;
+    /** When the first failure of the current streak happened, or null without one. */
+    firstFailureAt: number | null;
+    /** When the latest failure happened, or null without one. */
+    lastFailureAt: number | null;
+    /** The person was already told about this streak. */
+    told: boolean;
 }
 
-export const FRESH_WATCH: IWatchState = { failures: 0, retryAt: 0, stopped: false };
+export const FRESH_WATCH: IWatchState = { failures: 0, retryAt: 0, firstFailureAt: null, lastFailureAt: null, told: false };
 
 export type CheckVerdict =
     | "check"
     | "shutting-down"
     | "no-session"
     | "nothing-backed-up"
-    | "stopped"
     | "backing-off"
     | "busy";
 
@@ -93,6 +112,8 @@ export interface ICheckContext {
     hasItems: boolean;
     /** A run into the same repository and branch is queued or running. */
     busy: boolean;
+    /** The person asked for this check (Try Again) or is using Magnus, so the back-off does not apply. */
+    ignoreBackoff?: boolean;
 }
 
 /** Whether a background check for a server goes ahead now, and if not, why. */
@@ -106,10 +127,7 @@ export function checkVerdict(context: ICheckContext): CheckVerdict {
     if (!context.hasSession) {
         return "no-session";
     }
-    if (context.state.stopped) {
-        return "stopped";
-    }
-    if (context.now < context.state.retryAt) {
+    if (!context.ignoreBackoff && context.now < context.state.retryAt) {
         return "backing-off";
     }
     if (context.busy) {
@@ -119,27 +137,96 @@ export function checkVerdict(context: ICheckContext): CheckVerdict {
 }
 
 /**
- * After a background run failed. The next try waits at least one interval
- * (longer when GitHub said when to retry), and the third failure in a row
- * stops the periodic check. `warn` is true only on the failure that stops it,
- * so the person hears about it once.
+ * The wait before the next check after `failures` failures in a row: one
+ * interval, then twice that, and so on, never more than `MAX_RETRY_DELAY_MS`
+ * unless the interval itself is longer.
+ */
+export function retryDelayMs(failures: number, intervalMs: number): number {
+    const cap = Math.max(intervalMs, MAX_RETRY_DELAY_MS);
+    const doublings = Math.min(Math.max(failures - 1, 0), 20);
+
+    return Math.min(cap, intervalMs * 2 ** doublings);
+}
+
+/**
+ * After a background check failed, for whatever reason: a refusal from the
+ * server, no network, a timeout, or GitHub. The checks go on after a growing
+ * wait (longer when GitHub said when to retry). Nothing here tells the person;
+ * see `shouldTellStreak`.
  */
 export function afterBackgroundFailure(
     state: IWatchState,
     now: number,
     intervalMs: number,
     retryAt?: Date | null
-): { state: IWatchState; warn: boolean } {
+): IWatchState {
     const failures = state.failures + 1;
-    const stopped = state.stopped || failures >= MAX_BACKGROUND_FAILURES;
-    const after = Math.max(now + intervalMs, retryAt ? retryAt.getTime() : 0);
+    const after = Math.max(now + retryDelayMs(failures, intervalMs), retryAt ? retryAt.getTime() : 0);
 
-    return { state: { failures, retryAt: after, stopped }, warn: stopped && !state.stopped };
+    return {
+        failures,
+        retryAt: after,
+        firstFailureAt: state.firstFailureAt ?? now,
+        lastFailureAt: now,
+        told: state.told
+    };
 }
 
-/** After a background run that finished, or any manual backup: start afresh. */
+/** After a check that reached the server, or any manual backup that finished: start afresh. */
 export function afterBackgroundSuccess(): IWatchState {
     return { ...FRESH_WATCH };
+}
+
+/** The state once the person has been told about its streak. */
+export function markStreakTold(state: IWatchState): IWatchState {
+    return { ...state, told: true };
+}
+
+export interface IActivity {
+    now: number;
+    /** The VS Code window has the focus. */
+    focused: boolean;
+    /** When the person last did something with Magnus in this window, or null. */
+    lastActivityAt: number | null;
+}
+
+/** Whether the person is using Magnus right now: the window has the focus and they acted recently. */
+export function isActivelyUsing(activity: IActivity): boolean {
+    return activity.focused
+        && activity.lastActivityAt !== null
+        && activity.now - activity.lastActivityAt >= 0
+        && activity.now - activity.lastActivityAt <= ACTIVE_WINDOW_MS;
+}
+
+/**
+ * Whether to tell the person about a failure streak, right after a check
+ * failed. Only once per streak, only once it has lasted (`TELL_AFTER_FAILURES`
+ * failures over at least `TELL_AFTER_MS`), and only while the person is using
+ * Magnus, so a laptop that slept on another network shows nothing by itself.
+ */
+export function shouldTellStreak(state: IWatchState, activity: IActivity): boolean {
+    return !state.told
+        && state.failures >= TELL_AFTER_FAILURES
+        && state.firstFailureAt !== null
+        && activity.now - state.firstFailureAt >= TELL_AFTER_MS
+        && isActivelyUsing(activity);
+}
+
+/**
+ * Whether a Magnus action by the person should run the check now, ahead of
+ * the back-off: only during a streak, and not more often than
+ * `ACTIVITY_RETRY_GAP_MS`. A check that then fails while they are here is
+ * what may tell them; one that works ends the streak quietly.
+ */
+export function retryOnActivity(state: IWatchState, now: number): boolean {
+    if (state.failures === 0 || state.lastFailureAt === null) {
+        return false;
+    }
+    if (now < state.lastFailureAt) {
+        // The clock went back: retry rather than wait an unknown time.
+        return true;
+    }
+    return now - state.lastFailureAt >= ACTIVITY_RETRY_GAP_MS;
 }
 
 // #region Already reported

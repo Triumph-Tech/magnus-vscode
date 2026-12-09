@@ -3,7 +3,8 @@
  *
  * This is the path agents use: list, read, replace and propose. It has no command that
  * pushes a pending change, deletes anything or signs in. Push lives in VS Code,
- * and the session comes from VS Code.
+ * and the session comes from VS Code. The tools of `magnus mcp` (`mcpTools.ts`)
+ * run these same commands through `run`.
  */
 
 import { promises as fs } from "fs";
@@ -14,6 +15,7 @@ import { buildProposal, fingerprint, PendingRecord, proposedBytes, ServerMode } 
 import { PendingStore, SharedSession } from "../core/pendingStore";
 import { applyReplacements, decodeUtf8Text, describeReplaceFailure, TextEdit } from "../core/replaceText";
 import { joinDisplayPath, PathNotFoundError, resolveDisplayPath, splitDisplayPath } from "../core/treePath";
+import { rememberWrite } from "../core/undoWrite";
 import { AGENT_GUIDE, USAGE } from "./help";
 
 export type CliIo = {
@@ -265,7 +267,20 @@ async function submit(io: CliIo, args: Parsed, file: ResolvedFile, state: FileSt
 
         await file.http.writeContent(file.contentUrl, proposed);
 
-        const after = fingerprint(await file.http.readContent(file.contentUrl));
+        const stored = await file.http.readContent(file.contentUrl);
+        const after = fingerprint(stored);
+
+        // Kept so a person can put the earlier version back in VS Code. The
+        // write has happened either way, so a failure here changes nothing.
+        await rememberWrite(io.store, {
+            serverUrl: server,
+            contentUrl: file.contentUrl,
+            displayPath: file.displayPath,
+            previous: live,
+            written: stored,
+            source: "cli",
+            note: args.note
+        }, io.now());
 
         if (after !== fingerprint(proposed)) {
             throw new Error(`The server did not keep the content written to ${file.displayPath}. Check the file in VS Code.`);
@@ -531,6 +546,8 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
             case "replace": return await commandReplace(io, args);
             case "pending": return await commandPending(io, args);
             case "mode": return await commandMode(io, args);
+            // Plain `magnus mcp` is served before this runner is reached.
+            case "mcp": throw new UsageError("magnus mcp takes no options. An AI agent starts it and talks to it over standard input and output.");
             default: throw new UsageError(`Unknown command "${command}". Run: magnus help`);
         }
     }

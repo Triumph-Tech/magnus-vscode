@@ -32,7 +32,9 @@
     "onWalkthrough:magnus.gettingStarted",
     "onCommand:magnus.backup.backUpNow",
     "onCommand:magnus.backup.settings",
+    "onCommand:magnus.backup.choose",
     "onView:magnus-pending",
+    "onMcpCollection:magnus",
     "onStartupFinished"
   ],
   "main": "./dist/extension.js",
@@ -138,19 +140,19 @@
       },
       {
         "command": "magnus.pending.openDiff",
-        "title": "Review Pending Change",
+        "title": "Review",
         "category": "Magnus",
         "icon": "$(diff)"
       },
       {
         "command": "magnus.pending.push",
-        "title": "Push to Server (Make It Live)",
+        "title": "Push",
         "category": "Magnus",
         "icon": "$(cloud-upload)"
       },
       {
         "command": "magnus.pending.discard",
-        "title": "Discard (Throw Away This Change)",
+        "title": "Discard",
         "category": "Magnus",
         "icon": "$(discard)"
       },
@@ -161,18 +163,18 @@
       },
       {
         "command": "magnus.pending.showCliSetup",
-        "title": "Set Up AI Agents",
-        "category": "Magnus",
-        "icon": "$(rocket)"
-      },
-      {
-        "command": "magnus.pending.copyAssistantInstructions",
-        "title": "Copy Instructions for My AI Agent",
+        "title": "Make the magnus Command Available in Every Terminal",
         "category": "Magnus"
       },
       {
+        "command": "magnus.pending.copyAgentSetup",
+        "title": "Copy Setup for AI Agents",
+        "category": "Magnus",
+        "icon": "$(copy)"
+      },
+      {
         "command": "magnus.pending.reviewActiveFile",
-        "title": "Pending Change Waiting: Review",
+        "title": "Review Pending Change",
         "category": "Magnus"
       },
       {
@@ -196,20 +198,63 @@
         "category": "Magnus"
       },
       {
-        "command": "magnus.pending.openAssistantFolder",
-        "title": "Open a Place to Work with an AI Agent",
-        "category": "Magnus"
-      },
-      {
-        "command": "magnus.pending.addInstructionsToFolder",
-        "title": "Add Magnus Instructions to This Folder",
-        "category": "Magnus"
-      },
-      {
         "command": "magnus.pending.showInServers",
         "title": "Show in Servers List",
         "category": "Magnus",
         "icon": "$(list-tree)"
+      },
+      {
+        "command": "magnus.pending.undoLastPush",
+        "title": "Undo Last Push",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.undo",
+        "title": "Undo",
+        "category": "Magnus",
+        "icon": "$(history)"
+      },
+      {
+        "command": "magnus.pending.redo",
+        "title": "Redo",
+        "category": "Magnus",
+        "icon": "$(redo)"
+      },
+      {
+        "command": "magnus.pending.forgetRecent",
+        "title": "Remove from This List",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.openRecentDiff",
+        "title": "See What Changed",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.pushAll",
+        "title": "Push All",
+        "category": "Magnus",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "magnus.pending.discardAll",
+        "title": "Discard All",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.pushAllForServer",
+        "title": "Push All Pending Changes for a Server",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.discardAllForServer",
+        "title": "Discard All Pending Changes for a Server",
+        "category": "Magnus"
+      },
+      {
+        "command": "magnus.pending.undoBatch",
+        "title": "Undo the Last Push All",
+        "category": "Magnus"
       },
       {
         "command": "magnus.backup.backUpItem",
@@ -230,6 +275,11 @@
         "command": "magnus.backup.stopItem",
         "title": "Stop Backing Up This Item",
         "category": "Magnus"
+      },
+      {
+        "command": "magnus.backup.choose",
+        "title": "Choose What to Back Up",
+        "category": "Magnus"
       }
     ],
     "icons": {
@@ -241,6 +291,12 @@
         }
       }
     },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "magnus",
+        "label": "Magnus"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -280,13 +336,13 @@
       },
       {
         "view": "magnus-pending",
-        "contents": "Nothing is waiting for your review.\nIn Review mode, saving a file holds it here. Nothing goes live until you click Push.\nWhen an AI agent suggests a change to your Rock content, it shows up here first. Nothing goes live until you approve it.\n[Set Up AI Agents](command:magnus.pending.showCliSetup)\n[Open a Place to Work with an AI Agent](command:magnus.pending.openAssistantFolder)",
-        "when": "magnus:noPending && !magnus:assistantsReady"
+        "contents": "Changes waiting for your review show up here. Nothing is live until you push it.\nAI agents can make changes through Magnus too. They wait here the same way.\n[Copy Setup for AI Agents](command:magnus.pending.copyAgentSetup)",
+        "when": "magnus:noPending && !magnus:editorAgentHasTools"
       },
       {
         "view": "magnus-pending",
-        "contents": "Nothing is waiting for your review.\nIn Review mode, saving a file holds it here. Nothing goes live until you click Push.\nAI agents are set up. When one suggests a change, it shows up here, and nothing goes live until you click Push.\n[Add Magnus Instructions to This Folder](command:magnus.pending.addInstructionsToFolder)\n[Open a Place to Work with an AI Agent](command:magnus.pending.openAssistantFolder)\n[Copy Instructions for My AI Agent](command:magnus.pending.copyAssistantInstructions)",
-        "when": "magnus:noPending && magnus:assistantsReady"
+        "contents": "Changes waiting for your review show up here. Nothing is live until you push it.\nAI agents can make changes through Magnus too. They wait here the same way. The agent built into VS Code already has the Magnus tools.\n[Copy Setup for AI Agents](command:magnus.pending.copyAgentSetup)",
+        "when": "magnus:noPending && magnus:editorAgentHasTools"
       }
     ],
     "menus": {
@@ -380,8 +436,44 @@
           "when": "resourceScheme =~ /^magnus-(pending|live|base)$/"
         },
         {
-          "command": "magnus.pending.addInstructionsToFolder",
-          "when": "workspaceFolderCount > 0"
+          "command": "magnus.pending.undoLastPush",
+          "when": "resourceScheme =~ /^(ttmagnuss?|magnus-(pending|live|base|undo))$/"
+        },
+        {
+          "command": "magnus.pending.undo",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.redo",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.forgetRecent",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.openRecentDiff",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.pushAll",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.discardAll",
+          "when": "false"
+        },
+        {
+          "command": "magnus.pending.pushAllForServer",
+          "when": "!magnus:noPending"
+        },
+        {
+          "command": "magnus.pending.discardAllForServer",
+          "when": "!magnus:noPending"
+        },
+        {
+          "command": "magnus.pending.undoBatch",
+          "when": "magnus:canUndoBatch"
         },
         {
           "command": "magnus.backup.backUpItem",
@@ -404,7 +496,7 @@
           "when": "view == magnus-pending"
         },
         {
-          "command": "magnus.pending.showCliSetup",
+          "command": "magnus.pending.copyAgentSetup",
           "group": "navigation@1",
           "when": "view == magnus-pending"
         }
@@ -499,12 +591,17 @@
         {
           "command": "magnus.pending.push",
           "group": "inline@1",
-          "when": "view == magnus-pending && viewItem =~ /^pending(Change|Group)$/"
+          "when": "view == magnus-pending && viewItem == pendingChange"
         },
         {
           "command": "magnus.pending.discard",
           "group": "inline@2",
-          "when": "view == magnus-pending && viewItem =~ /^pending(Change|Group)$/"
+          "when": "view == magnus-pending && viewItem == pendingChange"
+        },
+        {
+          "command": "magnus.pending.pushAll",
+          "group": "inline@1",
+          "when": "view == magnus-pending && viewItem == pendingServer"
         },
         {
           "command": "magnus.pending.openDiff",
@@ -519,12 +616,62 @@
         {
           "command": "magnus.pending.push",
           "group": "2_act@1",
-          "when": "view == magnus-pending"
+          "when": "view == magnus-pending && viewItem == pendingChange"
         },
         {
           "command": "magnus.pending.discard",
           "group": "2_act@2",
-          "when": "view == magnus-pending"
+          "when": "view == magnus-pending && viewItem == pendingChange"
+        },
+        {
+          "command": "magnus.pending.pushAll",
+          "group": "2_act@1",
+          "when": "view == magnus-pending && viewItem =~ /^pending(Server|Group)$/"
+        },
+        {
+          "command": "magnus.pending.discardAll",
+          "group": "2_act@2",
+          "when": "view == magnus-pending && viewItem =~ /^pending(Server|Group)$/"
+        },
+        {
+          "command": "magnus.pending.undo",
+          "group": "inline@1",
+          "when": "view == magnus-pending && viewItem == recentWrite"
+        },
+        {
+          "command": "magnus.pending.redo",
+          "group": "inline@1",
+          "when": "view == magnus-pending && viewItem == recentWriteUndone"
+        },
+        {
+          "command": "magnus.pending.openRecentDiff",
+          "group": "1_review@1",
+          "when": "view == magnus-pending && viewItem =~ /^recentWrite/"
+        },
+        {
+          "command": "magnus.pending.undo",
+          "group": "2_act@1",
+          "when": "view == magnus-pending && viewItem == recentWrite"
+        },
+        {
+          "command": "magnus.pending.redo",
+          "group": "2_act@1",
+          "when": "view == magnus-pending && viewItem == recentWriteUndone"
+        },
+        {
+          "command": "magnus.pending.undoBatch",
+          "group": "2_act@1",
+          "when": "view == magnus-pending && viewItem == recentGroup && magnus:canUndoBatch"
+        },
+        {
+          "command": "magnus.pending.forgetRecent",
+          "group": "3_forget@1",
+          "when": "view == magnus-pending && viewItem =~ /^recentWrite/"
+        },
+        {
+          "command": "magnus.pending.undoLastPush",
+          "group": "section3@1",
+          "when": "view == magnus-servers && viewItem =~ /_hasUndo_/"
         },
         {
           "command": "magnus.pending.setMode",
@@ -545,6 +692,11 @@
           "command": "magnus.backup.stopItem",
           "group": "section7@2",
           "when": "view == magnus-servers && viewItem =~ /_isBackedUp_/"
+        },
+        {
+          "command": "magnus.backup.choose",
+          "group": "section7@1",
+          "when": "view == magnus-servers && viewItem =~ /^server_/"
         }
       ],
       "editor/title": [
@@ -572,11 +724,6 @@
           "command": "magnus.pending.showInServers",
           "group": "0_magnus@2",
           "when": "resourceScheme =~ /^magnus-(pending|live|base)$/"
-        },
-        {
-          "command": "magnus.pending.reviewActiveFile",
-          "group": "navigation@0",
-          "when": "resourceScheme =~ /^ttmagnuss?$/ && !isInDiffEditor && magnus:activeFileHasPending"
         }
       ],
       "editor/context": [
@@ -584,6 +731,11 @@
           "command": "magnus.pending.reviewActiveFile",
           "group": "0_magnus@0",
           "when": "resourceScheme =~ /^ttmagnuss?$/ && !isInDiffEditor && magnus:activeFileHasPending"
+        },
+        {
+          "command": "magnus.pending.undoLastPush",
+          "group": "0_magnus@1",
+          "when": "resourceScheme =~ /^ttmagnuss?$/ && !isInDiffEditor && magnus:activeFileHasUndo"
         }
       ]
     },
@@ -617,9 +769,15 @@
       "properties": {
         "magnus.backup.quietMinutes": {
           "type": "number",
-          "default": 5,
+          "default": 60,
           "minimum": 1,
-          "description": "After you push a change to a server that is backed up to GitHub, Magnus waits this many minutes without another push, then backs that server up. The shortest wait is 1 minute."
+          "description": "After you push a change to a server that is backed up to GitHub, Magnus waits this many minutes without another push, then backs that server up. A run of pushes becomes one commit. The shortest wait is 1 minute."
+        },
+        "magnus.backup.longestWaitMinutes": {
+          "type": "number",
+          "default": 240,
+          "minimum": 1,
+          "description": "If you keep pushing, Magnus backs the server up this many minutes after the first push anyway, so the backup never falls far behind."
         },
         "magnus.backup.checkMinutes": {
           "type": "number",
@@ -633,14 +791,14 @@
       {
         "id": "magnus.gettingStarted",
         "title": "Get Started with Magnus",
-        "description": "Connect to your Rock RMS server and start editing.",
+        "description": "Connect to your Rock server, make a change and push it.",
         "steps": [
           {
             "id": "magnus.addServer",
-            "title": "Add your first server",
-            "description": "Add a Rock RMS server. You'll need its URL, a username, and a password.\n\nAfter connecting, update the Magnus plugin settings on your server to choose which content types appear in the tree.\n[Add Server](command:magnus.addServer)",
+            "title": "Connect your Rock server",
+            "description": "You need its address, a username and a password.\n[Add Server](command:magnus.addServer)",
             "media": {
-              "markdown": "resources/walkthrough/sidebar.md"
+              "markdown": "resources/walkthrough/connect.md"
             },
             "completionEvents": [
               "onCommand:magnus.addServer",
@@ -649,10 +807,10 @@
           },
           {
             "id": "magnus.exploreTree",
-            "title": "Explore the server tree",
-            "description": "Open the **Magnus** icon in the activity bar. Your server appears as a folder tree of editable entities: Mobile Apps, AI Skills, Website Themes, Persisted Datasets, Lava Shortcodes, and more.\n[Show Magnus view](command:workbench.view.extension.magnus)",
+            "title": "Open a file",
+            "description": "Click any file in the Magnus view. You are looking at the server itself. Nothing is stored on this computer.\n[Show Magnus](command:workbench.view.extension.magnus)",
             "media": {
-              "markdown": "resources/walkthrough/sidebar.md"
+              "markdown": "resources/walkthrough/open.md"
             },
             "completionEvents": [
               "onCommand:workbench.view.extension.magnus"
@@ -660,11 +818,51 @@
           },
           {
             "id": "magnus.editInCloud",
-            "title": "Edit files",
-            "description": "Click any file in the **Magnus** view to open it. Magnus streams the file from the server; saving writes it straight back. Nothing is stored on disk and there is no sync step.",
+            "title": "Save, then push",
+            "description": "A save waits in Pending. Nothing is live until you push it.\n[Show Pending](command:magnus-pending.focus)",
             "media": {
-              "markdown": "resources/walkthrough/sidebar.md"
-            }
+              "markdown": "resources/walkthrough/push.md"
+            },
+            "completionEvents": [
+              "onCommand:magnus.pending.push",
+              "onCommand:magnus.pending.pushAll"
+            ]
+          },
+          {
+            "id": "magnus.gettingStarted.undo",
+            "title": "Changed your mind? Undo",
+            "description": "A push can be put back from Recently Pushed in the Pending view.\n[Show Pending](command:magnus-pending.focus)",
+            "media": {
+              "markdown": "resources/walkthrough/undo.md"
+            },
+            "completionEvents": [
+              "onCommand:magnus.pending.undo",
+              "onCommand:magnus.pending.undoLastPush",
+              "onCommand:magnus.pending.undoBatch"
+            ]
+          },
+          {
+            "id": "magnus.gettingStarted.agents",
+            "title": "Let an AI agent help",
+            "description": "Agents can make changes too. They wait in Pending like yours.\n[Copy Setup for AI Agents](command:magnus.pending.copyAgentSetup)",
+            "media": {
+              "markdown": "resources/walkthrough/agents.md"
+            },
+            "completionEvents": [
+              "onCommand:magnus.pending.copyAgentSetup"
+            ]
+          },
+          {
+            "id": "magnus.gettingStarted.backup",
+            "title": "Back up to GitHub (optional)",
+            "description": "Keep a copy of what is on the server in a GitHub repository.\n[Choose What to Back Up](command:magnus.backup.choose)",
+            "media": {
+              "markdown": "resources/walkthrough/backup.md"
+            },
+            "completionEvents": [
+              "onCommand:magnus.backup.choose",
+              "onCommand:magnus.backup.backUpItem"
+            ]
           }
         ]
       }

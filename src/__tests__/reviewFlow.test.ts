@@ -76,3 +76,18 @@ describe("mode in the status bar", () => {
         expect(all).not.toMatch(/\u2014|--/);
     });
 });
+
+describe("showFileAfterTidyUp", () => {
+    it("brings the file forward only when it already had its own tab", async () => {
+        const { showFileAfterTidyUp } = await import("../core/reviewFlow");
+
+        // The file was open beside its review: go back to it.
+        expect(showFileAfterTidyUp(true, true, false)).toBe(true);
+        expect(showFileAfterTidyUp(true, false, true)).toBe(true);
+        // Reviewed from the Pending list with the file never opened: no new tab.
+        expect(showFileAfterTidyUp(false, true, false)).toBe(false);
+        expect(showFileAfterTidyUp(false, true, true)).toBe(false);
+        // Pushed from the list with nothing open: nothing to show.
+        expect(showFileAfterTidyUp(true, false, false)).toBe(false);
+    });
+});

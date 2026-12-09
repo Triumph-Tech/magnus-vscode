@@ -13,11 +13,10 @@ import { execFile } from "child_process";
 import { homedir } from "os";
 import { dirname, join } from "path";
 import { Api, onSessionEstablished } from "../api";
-import { cloudUriForContentUrl, fileNameForContentUrl, normalizeServer } from "../core/itemUris";
 import {
-    agentInstructions, AGENTS_FILE_NAME, CLAUDE_FILE_NAME, instructionsSectionBody, instructionsTarget, parseTerminalRequest, planAgentsFile,
-    planAssistantFolder, planInstructions, sameFolder, terminalRequestAction
-} from "../core/assistantFolder";
+    BatchOutcome, BatchScope, ConfirmText, batchHasProblems, batchProblemMessage,     discardAllConfirm, liveCount, planBatch, pushAllConfirm, runBatch, serverDisplayName
+} from "../core/batchPending";
+import { cloudUriForContentUrl, fileNameForContentUrl, normalizeServer } from "../core/itemUris";
 import {
     baseBytes, classifyPush, fingerprint, PendingRecord, proposedBytes, ServerMode
 } from "../core/pendingDecisions";
@@ -27,24 +26,24 @@ import {
 } from "../core/pendingPlaces";
 import { PendingStore } from "../core/pendingStore";
 import { pushPending } from "../core/pushPending";
+import { UndoRecord } from "../core/undoHistory";
 import {
-    alreadyLiveMessage, directServersTooltip, discardedManyMessage, discardedMessage, modeStatusText, modeStatusTooltip, pushedManyMessage,
-    pushedMessage, reviewIdFrom, reviewPath, reviewQuery, ReviewSide, reviewTitle, serverChangesTitle, shortcutText, staleMessage
+    alreadyLiveMessage, directServersTooltip, modeStatusText, modeStatusTooltip, pendingViewBadge,     reviewIdFrom, reviewPath, reviewQuery, ReviewSide, reviewTitle, serverChangesTitle, shortcutText, showFileAfterTidyUp, staleMessage
 } from "../core/reviewFlow";
-import { candidateProfiles, planShellSetup } from "../core/shellSetup";
+import { agentSetupText, mcpLaunch } from "../core/mcpSetup";
+import { candidateProfiles, commandShims, planShellSetup } from "../core/shellSetup";
 import { stagedContent, stageSave } from "../core/stagedEditing";
 import { LearnedLocation, LocationMemory, locationKey, lookupLocation, mergeLocations } from "../core/treeLocations";
 import { MagnusTreeDataProvider } from "../magnusTreeDataProvider";
+import { RecentGroupNode, RecentNode, RecentWrites } from "./recentWrites";
 
 const PENDING_SCHEME = "magnus-pending";
 const LIVE_SCHEME = "magnus-live";
 const BASE_SCHEME = "magnus-base";
 const REVIEW_SCHEMES: Record<ReviewSide, string> = { pending: PENDING_SCHEME, live: LIVE_SCHEME, base: BASE_SCHEME };
 const VIEW_ID = "magnus-pending";
-const ASSISTANTS_READY_KEY = "magnus.assistantsReady";
-const TERMINAL_REQUEST_KEY = "magnus.assistantTerminalRequest";
-const TERMINAL_NAME = "Magnus Agent";
-const PASTE_ADVICE = "Paste them into an AI agent that runs on this computer, for example Claude Code in a VS Code terminal. A chat in a web browser or a phone app runs somewhere else and cannot reach Magnus.";
+/** The id of the MCP server definition provider, as `contributes.mcpServerDefinitionProviders` names it. */
+const MCP_PROVIDER_ID = "magnus";
 const STATUS_MESSAGE_MS = 4000;
 /** How long newly learned places wait before they are written, so a burst of tree loads is one write. */
 const LOCATION_SAVE_DELAY_MS = 5000;
@@ -56,7 +55,15 @@ type ServerNode = { kind: "server"; serverUrl: string; mode: ServerMode; count: 
 type GroupNode = { kind: "group"; serverUrl: string; key: string; label: string; ids: string[] };
 /** One pending change. `label` is the rest of its path below its group, when it has one. */
 type ChangeNode = { kind: "change"; record: PendingRecord; label?: string };
-type PendingNode = ServerNode | GroupNode | ChangeNode;
+/** What the Pending view shows: pending changes, then the Recently Pushed group below them. */
+type PendingNode = ServerNode | GroupNode | ChangeNode | RecentGroupNode | RecentNode;
+
+/** Whether a node is a pending change or holds some, as opposed to the Recently Pushed group. */
+function isPendingNode(node: unknown): node is ServerNode | GroupNode | ChangeNode {
+    const kind = node && typeof node === "object" ? (node as { kind?: unknown }).kind : undefined;
+
+    return kind === "server" || kind === "group" || kind === "change";
+}
 
 /** A brief note in the status bar, for something that simply worked. Never in the way. */
 function flash(text: string): void {
@@ -182,7 +189,8 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
     private readonly connected = new vscode.EventEmitter<string>();
     /** Fired with the server URL each time signing in to a server succeeds in this window. */
     public readonly onDidConnect = this.connected.event;
-    private activeFileItem: vscode.StatusBarItem;
+    /** Writes to the server that can be undone: the Recently Pushed group. */
+    private readonly recent: RecentWrites;
 
     public readonly onDidChangeTreeData = this.treeChanged.event;
     public readonly onDidChangeFile = this.fileChanged.event;
@@ -202,8 +210,25 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         catch {
             // A name only helps the status bar's own menu.
         }
-        this.activeFileItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1);
-        this.activeFileItem.command = "magnus.pending.reviewActiveFile";
+        this.recent = new RecentWrites(api, tree, store, {
+            hasPending: (serverUrl, contentUrl) => this.records.some(r => r.serverUrl === normalizeServer(serverUrl) && r.contentUrl === contentUrl),
+            fileForReview: uri => {
+                const record = isReviewUri(uri) ? this.recordForUri(uri) : undefined;
+
+                return record ? liveUri(record) ?? undefined : undefined;
+            },
+            didWrite: (serverUrl, contentUrl) => {
+                this.pushed.fire(serverUrl);
+
+                // A review of this file shows the server's copy on its left. It changed.
+                const record = this.records.find(r => r.serverUrl === normalizeServer(serverUrl) && r.contentUrl === contentUrl);
+
+                if (record) {
+                    this.liveSideChanged.fire(liveSideUri(record));
+                }
+            },
+            flash
+        });
         context.subscriptions.push(this.pushed, this.connected);
         // Subscribed here, before anything awaits, so no place the tree
         // reports while pending changes start up is missed.
@@ -220,10 +245,14 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         await this.loadLocations();
 
         this.treeView = vscode.window.createTreeView(VIEW_ID, { treeDataProvider: this, canSelectMany: true });
+        this.recent.start(context);
         context.subscriptions.push(
+            this.recent.onDidChangeRecords(() => {
+                this.treeChanged.fire(undefined);
+                this.updateBadge();
+            }),
             this.treeView,
             this.statusItem,
-            this.activeFileItem,
             this.lensesChanged,
             this.liveSideChanged,
             vscode.workspace.registerTextDocumentContentProvider(LIVE_SCHEME, this),
@@ -240,15 +269,17 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             vscode.commands.registerCommand("magnus.pending.openDiff", (node: ChangeNode) => this.openDiff(node.record)),
             vscode.commands.registerCommand("magnus.pending.push", (node?: PendingNode | vscode.Uri, selected?: PendingNode[]) => this.pushCommand(node, selected)),
             vscode.commands.registerCommand("magnus.pending.discard", (node?: PendingNode | vscode.Uri, selected?: PendingNode[]) => this.discardCommand(node, selected)),
+            vscode.commands.registerCommand("magnus.pending.pushAll", (node?: PendingNode) => this.pushAllCommand(node)),
+            vscode.commands.registerCommand("magnus.pending.discardAll", (node?: PendingNode) => this.discardAllCommand(node)),
+            vscode.commands.registerCommand("magnus.pending.pushAllForServer", () => this.pushAllCommand(undefined)),
+            vscode.commands.registerCommand("magnus.pending.discardAllForServer", () => this.discardAllCommand(undefined)),
             vscode.commands.registerCommand("magnus.pending.pushAnyway", (node?: PendingNode | vscode.Uri) => this.pushAnywayCommand(node)),
             vscode.commands.registerCommand("magnus.pending.discardMine", (node?: PendingNode | vscode.Uri) => this.discardCommand(node)),
             vscode.commands.registerCommand("magnus.pending.seeServerChanges", (node?: PendingNode | vscode.Uri) => this.seeServerChangesCommand(node)),
             vscode.commands.registerCommand("magnus.pending.closeReview", () => this.closeReviewCommand()),
-            vscode.commands.registerCommand("magnus.pending.openAssistantFolder", () => this.openAssistantFolder()),
             vscode.commands.registerCommand("magnus.pending.setMode", (node?: ServerNode) => this.setModeCommand(node)),
             vscode.commands.registerCommand("magnus.pending.showCliSetup", () => this.setUpAssistants()),
-            vscode.commands.registerCommand("magnus.pending.copyAssistantInstructions", () => this.copyAssistantInstructions()),
-            vscode.commands.registerCommand("magnus.pending.addInstructionsToFolder", () => this.addInstructionsCommand()),
+            vscode.commands.registerCommand("magnus.pending.copyAgentSetup", () => this.copyAgentSetup()),
             vscode.commands.registerCommand("magnus.pending.showInServers", (node?: PendingNode | vscode.Uri) => this.showInServersCommand(node)),
             vscode.window.onDidChangeWindowState(state => {
  if (state.focused) {
@@ -265,12 +296,11 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             write: (resource, contentUrl, content) => this.holdSave(resource, contentUrl, content)
         };
 
-        await vscode.commands.executeCommand("setContext", "magnus:assistantsReady", this.context.globalState.get<boolean>(ASSISTANTS_READY_KEY, false));
         this.shareSessions();
         await this.installCommand();
+        await this.registerMcpServer();
         this.startWatching();
         await this.refresh();
-        await this.openRequestedTerminal();
     }
 
     /**
@@ -315,26 +345,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         const runtime = process.execPath;
 
         try {
-            const unixShim = [
-                "#!/bin/sh",
-                "# Written by the Magnus extension each time VS Code starts.",
-                "if command -v node >/dev/null 2>&1; then",
-                `  exec node "${cli}" "$@"`,
-                "fi",
-                `ELECTRON_RUN_AS_NODE=1 exec "${runtime}" "${cli}" "$@"`,
-                ""
-            ].join("\n");
-            const windowsShim = [
-                "@echo off",
-                "where node >nul 2>nul",
-                "if %ERRORLEVEL%==0 (",
-                `  node "${cli}" %*`,
-                ") else (",
-                "  set ELECTRON_RUN_AS_NODE=1",
-                `  "${runtime}" "${cli}" %*`,
-                ")",
-                ""
-            ].join("\r\n");
+            const { unixShim, windowsShim } = commandShims(cli, runtime);
 
             await fs.writeFile(join(this.store.binDir, "magnus"), unixShim, { mode: 0o755 });
             await fs.chmod(join(this.store.binDir, "magnus"), 0o755);
@@ -347,20 +358,57 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         }
     }
 
+    /** Where an AI agent starts `magnus mcp` on this computer. */
+    private mcpLaunchHere(): ReturnType<typeof mcpLaunch> {
+        return mcpLaunch({ platform: process.platform, binDir: this.store.binDir, magnusHome: process.env.MAGNUS_HOME });
+    }
+
     /**
-     * One click: make the command available to agents outside VS Code,
-     * confirm it works, and hand over the sentence to give the agent.
+     * Give VS Code's own agent the Magnus tools, through VS Code's standard
+     * API for MCP servers. Older versions of VS Code have no such API, and
+     * then nothing happens.
+     */
+    private async registerMcpServer(): Promise<void> {
+        const api = mcpApi();
+
+        await vscode.commands.executeCommand("setContext", "magnus:editorAgentHasTools", api !== null);
+
+        if (!api) {
+            return;
+        }
+
+        try {
+            const launch = this.mcpLaunchHere();
+
+            this.context.subscriptions.push(api.register(MCP_PROVIDER_ID, {
+                provideMcpServerDefinitions: () => [api.stdioDefinition("Magnus", launch.command, launch.args, launch.env ?? {}, this.context.extension.packageJSON.version)]
+            }));
+        }
+        catch (error) {
+            console.error("Magnus: could not offer the Magnus tools to VS Code's agent", error);
+        }
+    }
+
+    /** Copy the standard MCP entry for `magnus mcp`, for any AI agent or a person to add. */
+    private async copyAgentSetup(): Promise<void> {
+        await vscode.env.clipboard.writeText(agentSetupText({ platform: process.platform, binDir: this.store.binDir, magnusHome: process.env.MAGNUS_HOME }));
+        flash("Magnus: setup for AI agents copied. Add it where your agent lists its MCP servers.");
+    }
+
+    /**
+     * Make the `magnus` command available to terminals outside VS Code, and
+     * confirm it works. AI agents that run commands use it this way.
      */
     private async setUpAssistants(): Promise<void> {
         const setUp = "Set Up";
         const choice = await vscode.window.showInformationMessage(
-            "Let AI agents work with Magnus?",
+            "Make the magnus command available in every terminal?",
             {
                 modal: true,
                 detail: [
-                    "This lets an AI agent on this computer, such as Claude Code, read your Rock content and suggest changes to it.",
-                    "A suggested change never goes live by itself. It waits in the Pending list in Magnus until you look at it and click Push.",
-                    "Magnus will add one line to your terminal's startup file so agents can find it. You only do this once."
+                    "This lets an AI agent that runs commands on this computer use the magnus command from any terminal, not only the ones inside VS Code.",
+                    "A change from an agent never goes live by itself in Review mode. It waits in the Pending list in Magnus until you look at it and click Push.",
+                    "Magnus will add one line to your terminal's startup file so the command can be found. You only do this once."
                 ].join("\n\n")
             },
             setUp
@@ -376,248 +424,13 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         }
         catch (error) {
             vscode.window.showErrorMessage(
-                `Magnus could not finish setting up AI agents: ${error instanceof Error ? error.message : String(error)}`,
+                `Magnus could not finish setting up the magnus command: ${error instanceof Error ? error.message : String(error)}`,
                 { modal: true, detail: "Nothing on your Rock server was changed. Send this message to whoever supports Magnus for you." }
             );
             return;
         }
 
-        await this.context.globalState.update(ASSISTANTS_READY_KEY, true);
-        await vscode.commands.executeCommand("setContext", "magnus:assistantsReady", true);
-
-        const place = "Open a Place to Work with an AI Agent";
-        const copy = "Copy Instructions";
-        const done = await vscode.window.showInformationMessage(
-            "Magnus is set up for AI agents.",
-            {
-                modal: true,
-                detail: [
-                    "One last step: tell your agent about Magnus.",
-                    "Open a Place to Work with an AI Agent opens a terminal where you can start your agent, in a folder where the agent learns about Magnus by itself.",
-                    `Or click Copy Instructions. ${PASTE_ADVICE}`,
-                    "If your agent is already open, close it and open it again first, so it notices the change."
-                ].join("\n\n")
-            },
-            place,
-            copy
-        );
-
-        if (done === place) {
-            await this.openAssistantFolder();
-        }
-        else if (done === copy) {
-            await this.copyAssistantInstructions();
-        }
-    }
-
-    private async copyAssistantInstructions(): Promise<void> {
-        await vscode.env.clipboard.writeText(agentInstructions());
-        vscode.window.showInformationMessage(`The instructions are copied. ${PASTE_ADVICE}`);
-    }
-
-    /** The command: add the Magnus section to the open folder's notes file. */
-    private async addInstructionsCommand(): Promise<void> {
-        const folder = vscode.workspace.workspaceFolders?.[0];
-
-        if (!folder) {
-            vscode.window.showInformationMessage("Open a folder first. Magnus adds its instructions to a file in the folder you have open.");
-            return;
-        }
-
-        const outcome = await this.addInstructionsToFolder(folder.uri, false);
-
-        if (outcome.kind === "added") {
-            vscode.window.showInformationMessage(
-                `Agents started in this folder now know about Magnus. If this folder is a shared repository, commit ${outcome.fileName} so your teammates get it too.`
-            );
-        }
-    }
-
-    /**
-     * Add the Magnus section to AGENTS.md or CLAUDE.md at the root of a
-     * folder, after showing the person exactly what will be added. With
-     * `offerCopy`, the dialog also offers to copy the instructions instead.
-     */
-    private async addInstructionsToFolder(folder: vscode.Uri, offerCopy: boolean): Promise<
-        { kind: "added" | "current"; fileName: string } | { kind: "copied" | "cancelled" | "failed" }
-    > {
-        const root = folder.fsPath;
-        const target = instructionsTarget({
-            agents: await isFile(join(root, AGENTS_FILE_NAME)),
-            claude: await isFile(join(root, CLAUDE_FILE_NAME))
-        });
-        const path = join(root, target.fileName);
-        let existing: string | null = null;
-
-        try {
-            existing = target.create ? null : await fs.readFile(path, "utf8");
-        }
-        catch (error) {
-            vscode.window.showErrorMessage(`Magnus could not read ${target.fileName}: ${errorText(error)}`);
-            return { kind: "failed" };
-        }
-
-        const plan = planInstructions(existing);
-
-        if (plan.kind === "unchanged") {
-            return { kind: "current", fileName: target.fileName };
-        }
-        if (plan.kind === "broken") {
-            vscode.window.showWarningMessage(
-                `${target.fileName} has a line where the Magnus instructions start but no line where they end, so Magnus cannot tell which part is its own. Remove the line that starts with [//]: # (magnus-instructions-start and try again.`
-            );
-            return { kind: "failed" };
-        }
-
-        const where = plan.kind === "create"
-            ? `Magnus will create ${target.fileName} in ${folderName(root)} with this text:`
-            : plan.kind === "append"
-                ? `Magnus will add this text to the end of ${target.fileName} in ${folderName(root)}. Nothing else in the file changes.`
-                : `Magnus will replace its own section in ${target.fileName} in ${folderName(root)} with this text. Nothing else in the file changes.`;
-        const add: vscode.MessageItem = { title: `Add to ${target.fileName}` };
-        const copy: vscode.MessageItem = { title: "Copy Instructions Instead" };
-        const choice = await vscode.window.showInformationMessage(
-            `Add Magnus instructions to ${target.fileName}?`,
-            {
-                modal: true,
-                detail: [
-                    where,
-                    instructionsSectionBody().join("\n"),
-                    "Magnus also puts a hidden line before and after this text, so it can update the section later without touching the rest of the file."
-                ].join("\n\n")
-            },
-            ...(offerCopy ? [add, copy] : [add])
-        );
-
-        if (choice === copy) {
-            await vscode.env.clipboard.writeText(agentInstructions());
-            return { kind: "copied" };
-        }
-        if (choice !== add) {
-            return { kind: "cancelled" };
-        }
-
-        try {
-            await fs.writeFile(path, plan.content, "utf8");
-        }
-        catch (error) {
-            vscode.window.showErrorMessage(`Magnus could not write ${target.fileName}: ${errorText(error)}`);
-            return { kind: "failed" };
-        }
-
-        return { kind: "added", fileName: target.fileName };
-    }
-
-    /**
-     * Give the person a folder and a terminal to start an agent in. In an
-     * open folder, Magnus offers to add its instructions to the folder's
-     * notes file, or to copy them instead. Otherwise Magnus makes a folder,
-     * leaves a note for the agent there, and opens it, which restarts the
-     * extension; `openRequestedTerminal` finishes the job.
-     */
-    private async openAssistantFolder(): Promise<void> {
-        const open = vscode.workspace.workspaceFolders ?? [];
-        const home = homedir();
-        const plan = planAssistantFolder(open.map(folder => folder.uri.fsPath), home, await isFolder(join(home, "Documents")));
-
-        if (plan.kind === "use-open-folder") {
-            const outcome = await this.addInstructionsToFolder(open[0].uri, true);
-
-            if (outcome.kind === "cancelled" || outcome.kind === "failed") {
-                return;
-            }
-
-            this.openAssistantTerminal(open[0].uri);
-
-            if (outcome.kind === "copied") {
-                vscode.window.showInformationMessage(`Start your agent in this terminal, for example type claude and press Enter. Then paste the instructions, which are already copied. ${PASTE_ADVICE}`);
-            }
-            else if (outcome.kind === "added") {
-                vscode.window.showInformationMessage(`Start your agent in this terminal, for example type claude and press Enter. Agents started in this folder now know about Magnus. If this folder is a shared repository, commit ${outcome.fileName} so your teammates get it too.`);
-            }
-            else {
-                vscode.window.showInformationMessage("Start your agent in this terminal, for example type claude and press Enter. It already knows how to use Magnus.");
-            }
-            return;
-        }
-
-        const useDefault: vscode.MessageItem = { title: plan.label };
-        const chooseOther: vscode.MessageItem = { title: "Choose a Different Folder" };
-        const choice = await vscode.window.showInformationMessage(
-            "Where should your agent work?",
-            {
-                modal: true,
-                detail: [
-                    `Magnus will open ${plan.suggested} in this window, creating it if needed, and leave a short note there that tells your agent how to use Magnus.`,
-                    "Nothing on your Rock server is changed."
-                ].join("\n\n")
-            },
-            useDefault,
-            chooseOther
-        );
-        let folder: string | undefined;
-
-        if (choice === useDefault) {
-            folder = plan.suggested;
-        }
-        else if (choice === chooseOther) {
-            const picked = await vscode.window.showOpenDialog({
-                canSelectFiles: false,
-                canSelectFolders: true,
-                canSelectMany: false,
-                openLabel: "Use This Folder",
-                title: "Choose a folder for your agent to work in"
-            });
-
-            folder = picked?.[0]?.fsPath;
-        }
-        if (!folder) {
-            return;
-        }
-
-        try {
-            await fs.mkdir(folder, { recursive: true });
-            await writeAgentsFile(folder);
-        }
-        catch (error) {
-            vscode.window.showErrorMessage(`Magnus could not prepare the folder ${folder}: ${errorText(error)}`);
-            return;
-        }
-
-        await this.context.globalState.update(TERMINAL_REQUEST_KEY, { folder, at: Date.now() });
-        await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(folder), false);
-    }
-
-    /** After the window opened the agent's folder, open the terminal that was asked for. */
-    private async openRequestedTerminal(): Promise<void> {
-        try {
-            const stored = this.context.globalState.get<unknown>(TERMINAL_REQUEST_KEY);
-            const open = vscode.workspace.workspaceFolders ?? [];
-            const action = terminalRequestAction(stored, open.map(folder => folder.uri.fsPath), Date.now(), process.platform);
-
-            if (action === "forget" || action === "open") {
-                await this.context.globalState.update(TERMINAL_REQUEST_KEY, undefined);
-            }
-
-            const request = parseTerminalRequest(stored);
-            const folder = request ? open.find(each => sameFolder(each.uri.fsPath, request.folder, process.platform)) : undefined;
-
-            if (action !== "open" || !folder) {
-                return;
-            }
-
-            this.openAssistantTerminal(folder.uri);
-            vscode.window.showInformationMessage("This is your Magnus working folder. Start your agent in this terminal, for example type claude and press Enter. It already knows how to use Magnus.");
-        }
-        catch (error) {
-            console.error("Magnus: could not open the agent terminal", error);
-        }
-    }
-
-    private openAssistantTerminal(folder: vscode.Uri): void {
-        const terminal = vscode.window.createTerminal({ name: TERMINAL_NAME, cwd: folder });
-
-        terminal.show();
+        flash("Magnus: the magnus command is ready in new terminals.");
     }
 
     /** Add the command's folder to the shell's startup file, or to the Windows user path. */
@@ -822,7 +635,8 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             try {
                 const watcher = watchFolder(folder, (_event, name) => {
                     // Remembered places are this window's own bookkeeping, not pending changes.
-                    if (folder === this.store.root && typeof name === "string" && name.startsWith("locations")) {
+                    // Undo records are watched by the Recently Pushed group itself.
+                    if (folder === this.store.root && typeof name === "string" && (name.startsWith("locations") || name.startsWith("undo"))) {
                         return;
                     }
                     this.scheduleRefresh();
@@ -966,9 +780,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
 
         // `badge` arrived after the oldest VS Code this extension supports.
         try {
-            (this.treeView as unknown as { badge?: { value: number; tooltip: string } }).badge = count > 0
-                ? { value: count, tooltip: `${count} pending change${count === 1 ? "" : "s"}` }
-                : undefined;
+            (this.treeView as unknown as { badge?: { value: number; tooltip: string } }).badge = pendingViewBadge({ pending: count, recentWrites: this.recent.count });
         }
         catch {
             // Older VS Code: no badge.
@@ -1013,15 +825,22 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
     // #region Tree
 
     public getTreeItem(node: PendingNode): vscode.TreeItem {
+        if (node.kind === "recentGroup") {
+            return this.recent.groupItem();
+        }
+        if (node.kind === "recentWrite") {
+            return this.recent.rowItem(node);
+        }
         if (node.kind === "server") {
-            const item = new vscode.TreeItem(hostOf(node.serverUrl), vscode.TreeItemCollapsibleState.Expanded);
+            // The short name and a bare count: the row has little room.
+            const item = new vscode.TreeItem(serverDisplayName(node.serverUrl, this.knownServers()), vscode.TreeItemCollapsibleState.Expanded);
 
-            item.description = node.mode === "direct" ? "direct mode" : `${node.count} pending`;
+            item.description = node.mode === "direct" ? `${node.count}  ·  direct mode` : `${node.count}`;
             item.iconPath = new vscode.ThemeIcon(node.mode === "direct" ? "warning" : "server");
             item.contextValue = "pendingServer";
-            item.tooltip = node.mode === "direct"
+            item.tooltip = `${hostOf(node.serverUrl)}\n\n${node.mode === "direct"
                 ? "Direct mode: saves go live on this server at once."
-                : "Review mode: saves wait here until you push them.";
+                : "Review mode: saves wait here until you push them."}`;
 
             return item;
         }
@@ -1029,8 +848,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         if (node.kind === "group") {
             const item = new vscode.TreeItem(node.label, vscode.TreeItemCollapsibleState.Expanded);
 
-            item.description = `${node.ids.length} pending`;
-            item.iconPath = new vscode.ThemeIcon("folder");
+            item.description = `${node.ids.length}`;
             item.contextValue = "pendingGroup";
             item.tooltip = `${node.key}\n\n${node.ids.length === 1 ? "1 pending change" : `${node.ids.length} pending changes`}`;
 
@@ -1046,9 +864,16 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         if (record.note) {
             tooltip.appendText(`${record.note}\n\n`);
         }
+        if (this.stale.has(record.id)) {
+            tooltip.appendText("The server copy changed after this change was made. Click to compare the two sides.\n\n");
+        }
         tooltip.appendText(`Proposed ${describeAge(record.updatedAt, new Date())} from ${record.source === "cli" ? "the magnus command" : "the editor"}.`);
 
-        item.description = record.note || undefined;
+        // A change skipped because the server copy moved says so on its row.
+        const stale = this.stale.has(record.id) ? "changed on the server" : "";
+
+        // The note is in the hover; the row keeps its room for the name.
+        item.description = stale || undefined;
         item.tooltip = tooltip;
         item.iconPath = new vscode.ThemeIcon("git-pull-request-draft");
         item.contextValue = "pendingChange";
@@ -1061,16 +886,23 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
     public getChildren(node?: PendingNode): PendingNode[] {
         if (!node) {
             const servers = [...new Set(this.records.map(r => r.serverUrl))].sort();
+            const recentGroup = this.recent.groupNode();
 
-            return servers.map(serverUrl => ({
-                kind: "server",
-                serverUrl,
-                mode: this.modes.get(serverUrl) ?? "propose",
-                count: this.records.filter(r => r.serverUrl === serverUrl).length
-            }));
+            return [
+                ...servers.map((serverUrl): ServerNode => ({
+                    kind: "server",
+                    serverUrl,
+                    mode: this.modes.get(serverUrl) ?? "propose",
+                    count: this.records.filter(r => r.serverUrl === serverUrl).length
+                })),
+                ...(recentGroup ? [recentGroup] : [])
+            ];
         }
 
-        if (node.kind === "change") {
+        if (node.kind === "recentGroup") {
+            return this.recent.children();
+        }
+        if (node.kind === "change" || node.kind === "recentWrite") {
             return [];
         }
 
@@ -1189,15 +1021,6 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         await vscode.commands.executeCommand("setContext", "magnus:reviewStaleHasBase", reviewStale && baseBytes(reviewed) !== null);
         this.updateStatus();
 
-        if (!record) {
-            this.activeFileItem.hide();
-            return;
-        }
-
-        this.activeFileItem.text = "$(clock) Not live yet: review this file's pending change";
-        this.activeFileItem.tooltip = `This file has a change that is not live yet. Click to review it, or press ${shortcutText(process.platform, "review")}.`;
-        this.activeFileItem.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
-        this.activeFileItem.show();
     }
 
     private async reviewActiveFile(): Promise<void> {
@@ -1240,7 +1063,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
                 arguments: [node]
             }),
             new vscode.CodeLens(top, { title: `Review${keys("review")}`, command: "magnus.pending.openDiff", arguments: [node] }),
-            new vscode.CodeLens(top, { title: `Push (Make It Live)${keys("push")}`, command: "magnus.pending.push", arguments: [node] }),
+            new vscode.CodeLens(top, { title: `Push${keys("push")}`, command: "magnus.pending.push", arguments: [node] }),
             new vscode.CodeLens(top, { title: "Discard", command: "magnus.pending.discard", arguments: [node] })
         ];
     }
@@ -1272,7 +1095,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
 
         return [
             new vscode.CodeLens(top, {
-                title: document.languageId === "sql" ? "Push (Make It Live)" : `Push (Make It Live)  ·  ${shortcutText(process.platform, "push")}`,
+                title: document.languageId === "sql" ? "Push" : `Push  ·  ${shortcutText(process.platform, "push")}`,
                 command: "magnus.pending.push",
                 arguments: [node]
             }),
@@ -1329,8 +1152,11 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             now: () => new Date()
         });
 
+        // Direct mode: written here rather than by the Servers list, so what
+        // it replaced is kept for Undo. A failed write throws, as before.
         if (outcome.kind === "write-live") {
-            return false;
+            await this.recent.writeDirect(serverUrl, contentUrl, content, place);
+            return true;
         }
 
         this.scheduleRefresh();
@@ -1340,7 +1166,6 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             return true;
         }
 
-        flash("Magnus: saved as a pending change. NOT live yet.");
 
         return true;
     }
@@ -1439,9 +1264,14 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             return record ? [record] : [];
         }
 
-        const nodes = Array.isArray(selected) && selected.length > 0 && selected.every(n => n && typeof n === "object" && "kind" in n)
+        // Rows of the Recently Pushed group are never pushed or discarded.
+        const nodes = (Array.isArray(selected) && selected.length > 0 && selected.every(n => n && typeof n === "object" && "kind" in n)
             ? selected
-            : node ? [node] : [];
+            : node ? [node] : []).filter(isPendingNode);
+
+        if (nodes.length === 0 && (node || (Array.isArray(selected) && selected.length > 0))) {
+            return [];
+        }
 
         if (nodes.length === 0) {
             const record = this.recordForUri(vscode.window.activeTextEditor?.document.uri);
@@ -1497,7 +1327,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
      */
     private async runPush(records: PendingRecord[], force: boolean): Promise<void> {
         const focused = vscode.window.activeTextEditor?.document.uri;
-        const done: { record: PendingRecord; result: "pushed" | "already-applied"; startedHere: boolean }[] = [];
+        const done: { record: PendingRecord; result: "pushed" | "already-applied"; undo: UndoRecord | null; startedHere: boolean }[] = [];
         const stale: PendingRecord[] = [];
 
         await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Magnus: pushing" }, async progress => {
@@ -1505,13 +1335,16 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
                 progress.report({ message: shownPlace(record) });
 
                 try {
-                    const result = await this.pushOne(record, force);
+                    const { result, undo, storedDifferently } = await this.pushOne(record, force);
 
+                    if (storedDifferently) {
+                        vscode.window.showWarningMessage(`${nameOf(record)} was pushed, but the server stored it differently from what was sent. Open the file to check it.`);
+                    }
                     if (result === "stale") {
                         stale.push(record);
                     }
                     else if (result !== "missing") {
-                        done.push({ record, result, startedHere: this.isShowing(record, focused) });
+                        done.push({ record, result, undo, startedHere: this.isShowing(record, focused) });
                     }
                 }
                 catch (error) {
@@ -1527,12 +1360,17 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         }
 
         if (done.length === 1) {
-            const { record, result } = done[0];
+            const { record, result, undo } = done[0];
 
-            flash(result === "already-applied" ? alreadyLiveMessage(nameOf(record)) : pushedMessage(nameOf(record), hostOf(record.serverUrl)));
+            // A push needs no word: the row moves to Recently Pushed. Only the
+            // surprise does: the server already had this content.
+            if (result === "already-applied") {
+                flash(alreadyLiveMessage(nameOf(record)));
+            }
         }
-        else if (done.length > 1) {
-            flash(pushedManyMessage(done.length));
+
+        if (done.some(each => each.undo)) {
+            this.recent.scheduleReload();
         }
 
         // A file that changed on the server: nothing was written. Show both
@@ -1549,7 +1387,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
     }
 
     /** Push one record and say what happened. Nothing is shown to the person here. */
-    private async pushOne(stored: PendingRecord, force: boolean): Promise<"pushed" | "already-applied" | "stale" | "missing"> {
+    private async pushOne(stored: PendingRecord, force: boolean): Promise<{ result: "pushed" | "already-applied" | "stale" | "missing"; undo: UndoRecord | null; storedDifferently: boolean }> {
         // Read the record again: the proposal may have been edited or replaced
         // since the tree was drawn, and an unsaved edit in the diff must not
         // be left behind.
@@ -1572,14 +1410,15 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
                 this.setStale(stored.id, true);
                 return false;
             },
-            now: () => new Date()
+            now: () => new Date(),
+            log: error => console.error("Magnus: could not remember a push for Undo", error)
         });
 
         if (result.kind === "missing") {
-            return "missing";
+            return { result: "missing", undo: null, storedDifferently: false };
         }
         if (result.kind === "declined") {
-            return "stale";
+            return { result: "stale", undo: null, storedDifferently: false };
         }
 
         this.setStale(stored.id, false);
@@ -1588,22 +1427,22 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             this.pushed.fire(stored.serverUrl);
         }
 
-        if (result.kind === "pushed" && result.storedDifferently) {
-            vscode.window.showWarningMessage(`${nameOf(stored)} was pushed, but the server stored it differently from what was sent. Open the file to check it.`);
-        }
-
-        return result.kind;
+        return result.kind === "pushed"
+            ? { result: "pushed", undo: result.undo, storedDifferently: result.storedDifferently }
+            : { result: result.kind, undo: null, storedDifferently: false };
     }
 
     /**
      * After a push or discard: close the review, make the file show what the
-     * server has, and bring the file forward if the person was looking at it
-     * or its review. None of this may stop the push or discard itself.
+     * server has, and bring the file forward if it already had its own tab. None of this may stop the push or discard itself.
      */
     private async tidyUp(record: PendingRecord, startedHere: boolean): Promise<void> {
         try {
-            const closed = await this.closeReviews(record.id);
             const resource = liveUri(record);
+            // Looked up before the review closes, so only a tab the person
+            // already had counts.
+            const fileTabOpen = resource !== null && this.hasFileTab(resource);
+            const closed = await this.closeReviews(record.id);
 
             if (!resource) {
                 return;
@@ -1611,13 +1450,25 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
 
             this.tree.notifyFileChanged(resource);
 
-            if (closed || startedHere) {
+            if (showFileAfterTidyUp(fileTabOpen, closed, startedHere)) {
                 await vscode.window.showTextDocument(resource, { preview: false });
             }
         }
         catch (error) {
             console.error("Magnus: could not tidy up after a pending change", error);
         }
+    }
+
+    /** Whether the file has a tab of its own, not counting a review of it. */
+    private hasFileTab(resource: vscode.Uri): boolean {
+        const tabGroups = (vscode.window as { tabGroups?: vscode.TabGroups }).tabGroups;
+
+        if (!tabGroups) {
+            return vscode.workspace.textDocuments.some(document => document.uri.toString() === resource.toString());
+        }
+
+        return tabGroups.all.some(group => group.tabs.some(tab =>
+            tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === resource.toString()));
     }
 
     /** Close every open tab that shows a side of this record's review. Returns whether any was open. */
@@ -1659,6 +1510,7 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         }
 
         if (had !== isStale) {
+            this.treeChanged.fire(undefined);
             this.lensesChanged.fire();
             this.updateActiveFile().catch(() => undefined);
         }
@@ -1749,6 +1601,11 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
             return;
         }
 
+        await this.discardRecords(records);
+    }
+
+    /** Delete these pending changes from this computer and tidy up their tabs. The caller has asked. */
+    private async discardRecords(records: PendingRecord[]): Promise<void> {
         const focused = vscode.window.activeTextEditor?.document.uri;
         const startedHere = new Map(records.map(r => [r.id, this.isShowing(r, focused)]));
 
@@ -1765,8 +1622,6 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         for (const record of records) {
             await this.tidyUp(record, startedHere.get(record.id) ?? false);
         }
-
-        flash(records.length === 1 ? discardedMessage(nameOf(records[0])) : discardedManyMessage(records.length));
     }
 
     private async revertUnsaved(record: PendingRecord): Promise<void> {
@@ -1783,6 +1638,165 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
         catch (error) {
             console.error("Magnus: could not revert an unsaved review", error);
         }
+    }
+
+    // #endregion
+
+    // #region Push All and Discard All
+
+    /** Every server this window knows, so a name can tell production from a sandbox on the same domain. */
+    private knownServers(): string[] {
+        return [...new Set([...this.context.globalState.get<string[]>("KnownServers", []), ...this.records.map(r => r.serverUrl)].map(normalizeServer))];
+    }
+
+    /**
+     * What a Push All or Discard All applies to: the server or group row it
+     * was chosen on, or, from the Command Palette, a server with pending
+     * changes, asking which when there is more than one.
+     */
+    private async batchScope(node: PendingNode | undefined, verb: "Push" | "Discard"): Promise<BatchScope | undefined> {
+        if (node) {
+            if (node.kind === "server") {
+                return { serverUrl: node.serverUrl };
+            }
+            if (node.kind === "group") {
+                return { serverUrl: node.serverUrl, group: { key: node.key, label: node.label } };
+            }
+            return undefined;
+        }
+
+        const servers = [...new Set(this.records.map(r => r.serverUrl))].sort();
+
+        if (servers.length === 0) {
+            flash("Magnus: nothing is pending.");
+            return undefined;
+        }
+        if (servers.length === 1) {
+            return { serverUrl: servers[0] };
+        }
+
+        const pick = await vscode.window.showQuickPick(
+            servers.map(serverUrl => ({ label: hostOf(serverUrl), description: `${this.records.filter(r => r.serverUrl === serverUrl).length} pending`, serverUrl })),
+            { placeHolder: `${verb} all pending changes for which server?` }
+        );
+
+        return pick ? { serverUrl: pick.serverUrl } : undefined;
+    }
+
+    private async pushAllCommand(node?: PendingNode): Promise<void> {
+        const scope = await this.batchScope(node, "Push");
+
+        if (!scope) {
+            return;
+        }
+
+        const plan = planBatch(this.records, scope);
+
+        if (plan.length === 0) {
+            flash("Magnus: nothing is pending there.");
+            return;
+        }
+
+        const serverName = serverDisplayName(scope.serverUrl, this.knownServers());
+
+        // Push is the only choice offered, so it is the dialog's first button
+        // and Enter takes it. Escape and Cancel push nothing.
+        const text: ConfirmText = pushAllConfirm(scope, serverName, plan.map(item => item.line));
+        const push: vscode.MessageItem = { title: text.confirm };
+        const choice = await vscode.window.showWarningMessage(text.message, { modal: true, detail: text.detail || undefined }, push);
+
+        if (choice !== push) {
+            return;
+        }
+
+        await this.runBatchPush(plan.map(item => item.record));
+    }
+
+    /**
+     * Push a batch one file at a time, each with the same check as a single
+     * push. A file that changed on the server is skipped and stays pending;
+     * a push that fails stops the rest. Quiet when it all went live.
+     */
+    private async runBatchPush(records: PendingRecord[]): Promise<void> {
+        const focused = vscode.window.activeTextEditor?.document.uri;
+        const startedHere = new Map(records.map(r => [r.id, this.isShowing(r, focused)]));
+
+        const outcome: BatchOutcome<PendingRecord, UndoRecord> = await vscode.window.withProgress({ location: { viewId: VIEW_ID } }, () =>
+            vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: "Magnus: pushing" }, progress =>
+                runBatch<PendingRecord, UndoRecord>(
+                    records,
+                    async record => {
+                        const { result, undo, storedDifferently } = await this.pushOne(record, false);
+
+                        return result === "pushed" ? { kind: "pushed", undo, storedDifferently } : { kind: result };
+                    },
+                    (_record, index) => progress.report({ message: `${index + 1} of ${records.length}` })
+                )));
+
+        await this.refresh();
+
+        for (const record of [...outcome.pushed.map(each => each.record), ...outcome.alreadyLive]) {
+            await this.tidyUp(record, startedHere.get(record.id) ?? false);
+        }
+
+        const undos = outcome.pushed.flatMap(each => each.undo ? [each.undo] : []);
+        const live = liveCount(outcome);
+
+        // No message when all went live: the rows move to Recently Pushed. The
+        // batch is remembered for "Undo the Last Push All".
+        if (undos.length > 0) {
+            this.recent.rememberBatch(undos);
+            this.recent.scheduleReload();
+        }
+
+        if (!batchHasProblems(outcome)) {
+            return;
+        }
+
+        // One notification for everything that did not go live. Review opens
+        // the first file that changed on the server, beside the pending change.
+        const review = "Review";
+        const message = batchProblemMessage(outcome, nameOf);
+        const shown = outcome.stale.length > 0 ? vscode.window.showWarningMessage(message, review) : vscode.window.showWarningMessage(message);
+        const first = outcome.stale[0];
+
+        shown.then(choice => {
+            if (choice === review && first) {
+                this.openDiff(first, false).catch(error => console.error("Magnus: could not open the comparison", error));
+            }
+        }, () => undefined);
+    }
+
+    private async discardAllCommand(node?: PendingNode): Promise<void> {
+        const scope = await this.batchScope(node, "Discard");
+
+        if (!scope) {
+            return;
+        }
+
+        const plan = planBatch(this.records, scope);
+
+        if (plan.length === 0) {
+            flash("Magnus: nothing is pending there.");
+            return;
+        }
+
+        const serverName = serverDisplayName(scope.serverUrl, this.knownServers());
+        const text: ConfirmText = discardAllConfirm(scope, serverName, plan.map(item => item.line));
+
+        // Keeping the changes comes first, so it is the one Enter takes, as in
+        // the single Discard. Escape also keeps them.
+        const keep: vscode.MessageItem = { title: text.cancel ?? "Keep My Changes" };
+        const discard: vscode.MessageItem = { title: text.confirm };
+        const choice = await vscode.window.showWarningMessage(text.message, { modal: true, detail: text.detail || undefined }, keep, discard);
+
+        if (choice !== discard) {
+            return;
+        }
+
+        const records = plan.map(item => item.record);
+
+        await this.discardRecords(records);
     }
 
     // #endregion
@@ -1884,48 +1898,28 @@ class PendingFeature implements vscode.TreeDataProvider<PendingNode>, vscode.Fil
     // #endregion
 }
 
-async function isFile(path: string): Promise<boolean> {
-    try {
-        return (await fs.stat(path)).isFile();
-    }
-    catch {
-        return false;
-    }
-}
+/** The parts of VS Code's MCP API that Magnus uses. VS Code 1.69 has none of it. */
+type McpApi = {
+    register(id: string, provider: { provideMcpServerDefinitions(): unknown[] }): vscode.Disposable;
+    stdioDefinition(label: string, command: string, args: string[], env: Record<string, string>, version?: string): unknown;
+};
 
-/** The last part of a folder's path, the name a person knows it by. */
-function folderName(path: string): string {
-    return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
-}
+/** VS Code's MCP API, or null when this version of VS Code does not have it. */
+function mcpApi(): McpApi | null {
+    const lm = (vscode as unknown as { lm?: { registerMcpServerDefinitionProvider?: unknown } }).lm;
+    const register = lm?.registerMcpServerDefinitionProvider;
+    const Definition = (vscode as unknown as Record<string, unknown>)["McpStdioServerDefinition"];
 
-async function isFolder(path: string): Promise<boolean> {
-    try {
-        return (await fs.stat(path)).isDirectory();
-    }
-    catch {
-        return false;
-    }
-}
-
-/** Write the note for the agent, unless a file of someone else's is already there. */
-async function writeAgentsFile(folder: string): Promise<void> {
-    const path = join(folder, AGENTS_FILE_NAME);
-    let existing: string | null = null;
-
-    try {
-        existing = await fs.readFile(path, "utf8");
-    }
-    catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw error;
-        }
+    if (typeof register !== "function" || typeof Definition !== "function") {
+        return null;
     }
 
-    const plan = planAgentsFile(existing);
+    type DefinitionClass = new (label: string, command: string, args: string[], env: Record<string, string>, version?: string) => unknown;
 
-    if (plan.kind === "write") {
-        await fs.writeFile(path, plan.content, "utf8");
-    }
+    return {
+        register: (id, provider) => (register as McpApi["register"]).call(lm, id, provider),
+        stdioDefinition: (label, command, args, env, version) => new (Definition as DefinitionClass)(label, command, args, env, version)
+    };
 }
 
 /** What other features can follow about pending changes. */

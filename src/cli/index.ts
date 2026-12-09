@@ -1,5 +1,6 @@
 import * as readline from "readline";
 import { PendingStore } from "../core/pendingStore";
+import { serveMcp } from "./mcp";
 import { CliIo, run } from "./run";
 
 function readStdin(): Promise<Uint8Array> {
@@ -42,7 +43,11 @@ const io: CliIo = {
     now: () => new Date()
 };
 
-run(process.argv.slice(2), io).then(
+const argv = process.argv.slice(2);
+
+// `magnus mcp` keeps reading standard input line by line for as long as the
+// AI agent is connected, so it runs outside the one-shot command runner.
+(argv[0] === "mcp" && argv.length === 1 ? serveMcp() : run(argv, io)).then(
     code => {
  process.exitCode = code; 
 },

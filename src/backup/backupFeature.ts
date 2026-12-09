@@ -20,19 +20,29 @@ import type { IStampObservation } from "../pollDecisions";
 import {
     afterBackgroundFailure,
     afterBackgroundSuccess,
-    backgroundCommittedStatus,
-    backgroundStoppedMessage,
+    backupChoiceChanges,
+    backupChoices,
+    backupKindLabel,
+    backupRowNote,
+    backgroundFailingMessage,
+    backgroundRecoveredStatus,
     BackupCancelled,
     backupErrorMessage,
     BackupQueue,
     BackupResult,
     busyMessage,
+    checkBusyStatus,
     checkIntervalMs,
     checkVerdict,
+    CHOICE_NOTHING_FOUND_MESSAGE,
+    CHOICE_PLACEHOLDER,
+    choiceAppliedStatus,
+    choiceDescription,
+    choiceLabel,
+    choiceTitle,
     clearReport,
     commitWebUrl,
     committedMessage,
-    committedStatus,
     confirmationDetail,
     confirmationQuestion,
     conflictsMessage,
@@ -40,15 +50,19 @@ import {
     DEFAULT_CHECK_MINUTES,
     emptyRepositoryMessage,
     FetchChildren,
+    findBackupCandidates,
     findRoot,
     findSetup,
     firstBackupNeedsReviewMessage,
     folderPrompt,
+    folderTakenBy,
+    folderTakenMessage,
     forgetReports,
     FRESH_WATCH,
     gitHubErrorMessage,
     GitHubClient,
     GitHubError,
+    IBackupChoice,
     IBackupConflict,
     IBackupPlan,
     IBackupProgress,
@@ -65,6 +79,7 @@ import {
     locateRoot,
     lockDecision,
     lockTtlMs,
+    markStreakTold,
     missingSituation,
     needsReviewMessage,
     normalizeBaseFolder,
@@ -79,19 +94,29 @@ import {
     queuedReads,
     queueKey,
     quietPeriodMs,
+    longestWaitMs,
+    pushWaitMs,
     ReportKind,
     ReportMemory,
+    retryOnActivity,
     reviewSituation,
     rootMissingMessage,
     runBackup,
+    sameSegments,
     scopeLabel,
     serializeCheckLock,
     serverHost,
+    shouldTellStreak,
     StampAnswer,
     START_CHECK_DELAY_MS,
+    STOP_CHOICE_BUTTON,
+    stopChoiceDetail,
+    stopChoiceQuestion,
     stopConfirmation,
     stoppedMessage,
-    suggestBaseFolder,
+    suggestBaseFolderFor,
+    TRY_AGAIN,
+    unlistedMessage,
     UP_TO_DATE_MESSAGE,
     withBackedUp,
     withoutRoot,
@@ -99,6 +124,7 @@ import {
     withSetup,
     withTarget
 } from "../core/backup";
+import { appendCheckLog, checkLogEntry, checkLogLine, describeCheckFailure, ICheckFailure, parseCheckLog, serializeCheckLog } from "../core/backup/checkFailures";
 import { MagnusTreeDataProvider } from "../magnusTreeDataProvider";
 import { IPendingChanges } from "../pending/pendingFeature";
 
@@ -107,6 +133,8 @@ const GITHUB_PROVIDER = "github";
 const GITHUB_SCOPES = ["repo"];
 const MARK_CAN_BACK_UP = "canBackUp_";
 const MARK_BACKED_UP = "isBackedUp_";
+/** The URI schemes of files opened from a Rock server in the Servers list. */
+const MAGNUS_SCHEMES = new Set(["ttmagnus", "ttmagnuss"]);
 /** Steps after which stopping would leave work half done on GitHub's side. */
 const CANCELLABLE_STEPS = new Set<IBackupProgress["step"]>(["reading-github", "reading-server", "planning", "retrying"]);
 
@@ -177,10 +205,13 @@ class BackupFeature implements vscode.Disposable {
     private readonly store: PendingStore;
     private setups: IBackupServerSetup[] = [];
     private readonly timers = new Map<string, NodeJS.Timeout>();
+    /** When the first push of the run a server's quiet period is waiting on happened. */
+    private readonly firstPushAt = new Map<string, number>();
     private readonly queue = new BackupQueue();
     /** Servers with an automatic run already waiting in the queue, so pushes in a burst start one run. */
     private readonly waitingAutomatic = new Set<string>();
     private disposed = false;
+    private markersRegistration: vscode.Disposable | undefined;
     /** Servers with a Rock session in this window. Background checks never sign in themselves. */
     private readonly sessions = new Set<string>();
     /** Servers whose start-up check is scheduled or done in this window. */
@@ -188,11 +219,17 @@ class BackupFeature implements vscode.Disposable {
     private readonly startTimers = new Map<string, NodeJS.Timeout>();
     private checkTimer: NodeJS.Timeout | undefined;
     private readonly watch = new Map<string, IWatchState>();
+    /** Servers with a background check under way, so a tick and a retry never overlap. */
+    private readonly checking = new Set<string>();
     private reported: ReportMemory = new Map();
+    /** When the person last did something with Magnus in this window, for telling them about failed checks. */
+    private lastActivityAt: number | null = null;
     /** Names this window in the cross-window check lock. */
     private readonly windowId = randomBytes(8).toString("hex");
     /** Servers whose check lock this window wrote, to release on close. */
     private readonly heldLocks = new Set<string>();
+    /** Drawn rows that can be backed up, by server and display names, so they can be drawn again when their setup changes. */
+    private readonly rootRows = new Map<string, ITreeNode>();
 
     public constructor(api: Api, tree: MagnusTreeDataProvider, store: PendingStore) {
         this.api = api;
@@ -201,16 +238,46 @@ class BackupFeature implements vscode.Disposable {
     }
 
     public register(context: vscode.ExtensionContext, pending: IPendingChanges): void {
-        this.tree.contextMarkers = node => this.markers(node);
+        this.markersRegistration = this.tree.addContextMarkers(node => this.markers(node));
+        this.tree.describeBackup = node => this.describe(node);
 
         context.subscriptions.push(
             this,
-            vscode.commands.registerCommand("magnus.backup.backUpItem", (node?: ITreeNode) => this.backUpItemCommand(node)),
-            vscode.commands.registerCommand("magnus.backup.backUpNow", (node?: ITreeNode) => this.backUpNowCommand(node)),
-            vscode.commands.registerCommand("magnus.backup.settings", () => this.settingsCommand()),
-            vscode.commands.registerCommand("magnus.backup.stopItem", (node?: ITreeNode) => this.stopItemCommand(node)),
-            pending.onDidPush(serverUrl => void this.afterPush(serverUrl)),
+            vscode.commands.registerCommand("magnus.backup.backUpItem", (node?: ITreeNode) => {
+                this.noteUserActivity({ retry: false });
+                return this.backUpItemCommand(node);
+            }),
+            vscode.commands.registerCommand("magnus.backup.backUpNow", (node?: ITreeNode) => {
+                this.noteUserActivity({ retry: false });
+                return this.backUpNowCommand(node);
+            }),
+            vscode.commands.registerCommand("magnus.backup.settings", () => {
+                this.noteUserActivity();
+                return this.settingsCommand();
+            }),
+            vscode.commands.registerCommand("magnus.backup.stopItem", (node?: ITreeNode) => {
+                this.noteUserActivity();
+                return this.stopItemCommand(node);
+            }),
+            vscode.commands.registerCommand("magnus.backup.choose", (node?: ITreeNode) => {
+                this.noteUserActivity({ retry: false });
+                return this.chooseCommand(node);
+            }),
+            pending.onDidPush(serverUrl => {
+                this.noteUserActivity();
+                void this.afterPush(serverUrl);
+            }),
             pending.onDidConnect(serverUrl => this.onConnected(serverUrl)),
+            vscode.window.onDidChangeActiveTextEditor(editor => {
+                if (editor && MAGNUS_SCHEMES.has(editor.document.uri.scheme)) {
+                    this.noteUserActivity();
+                }
+            }),
+            vscode.workspace.onDidSaveTextDocument(document => {
+                if (MAGNUS_SCHEMES.has(document.uri.scheme)) {
+                    this.noteUserActivity();
+                }
+            }),
             vscode.workspace.onDidChangeConfiguration(event => {
                 if (event.affectsConfiguration("magnus.backup.checkMinutes")) {
                     this.restartCheckTimer();
@@ -219,6 +286,10 @@ class BackupFeature implements vscode.Disposable {
             vscode.window.onDidChangeWindowState(state => {
                 if (state.focused) {
                     void this.reloadSetups();
+                    // Coming back to a window showing a Magnus file is using Magnus.
+                    if (MAGNUS_SCHEMES.has(vscode.window.activeTextEditor?.document.uri.scheme ?? "")) {
+                        this.noteUserActivity();
+                    }
                 }
             })
         );
@@ -249,9 +320,10 @@ class BackupFeature implements vscode.Disposable {
             void this.releaseCheckLock(server);
         }
         this.heldLocks.clear();
-        if (this.tree.contextMarkers) {
-            this.tree.contextMarkers = undefined;
-        }
+        this.markersRegistration?.dispose();
+        this.markersRegistration = undefined;
+        this.tree.describeBackup = undefined;
+        this.rootRows.clear();
     }
 
     // #region Setup
@@ -288,6 +360,39 @@ class BackupFeature implements vscode.Disposable {
         const root = findRoot(findSetup(this.setups, node.serverUrl), this.tree.getDisplaySegments(node), node.itemDescriptor.uri);
 
         return root ? `${MARK_CAN_BACK_UP}${MARK_BACKED_UP}` : MARK_CAN_BACK_UP;
+    }
+
+    /** The grey words and tooltip for a backed up row, from the setup in memory. */
+    private describe(node: ITreeNode): { description: string; tooltip: string } | undefined {
+        if (node.isServer || !node.itemDescriptor.isFolder || !isBackupRootUri(node.itemDescriptor.uri)) {
+            return undefined;
+        }
+
+        const segments = this.tree.getDisplaySegments(node);
+
+        if (segments) {
+            this.rootRows.set(this.rowKey(node.serverUrl, segments), node);
+        }
+
+        const setup = findSetup(this.setups, node.serverUrl);
+        const root = findRoot(setup, segments, node.itemDescriptor.uri);
+
+        return setup && root ? backupRowNote(setup, root.backedUpAt) : undefined;
+    }
+
+    private rowKey(serverUrl: string, segments: readonly string[]): string {
+        return `${normalizeServer(serverUrl)}\n${segments.join("\n")}`;
+    }
+
+    /** Draw again the rows of these items, where they are drawn. */
+    private repaintRows(serverUrl: string, segmentsList: readonly (readonly string[])[]): void {
+        for (const segments of segmentsList) {
+            const node = this.rootRows.get(this.rowKey(serverUrl, segments));
+
+            if (node) {
+                this.tree.repaint(node);
+            }
+        }
     }
 
     /**
@@ -384,23 +489,39 @@ class BackupFeature implements vscode.Disposable {
             return undefined;
         }
 
+        const others = await this.reloadSetups();
+        const suggestion = suggestBaseFolderFor(serverUrl, { owner, repo, branch }, others);
+        // Two servers in one folder would overwrite each other's backups.
+        const taken = (setups: readonly IBackupServerSetup[], baseFolder: string): string | undefined => {
+            const other = folderTakenBy(setups, serverUrl, { owner, repo, branch, baseFolder });
+
+            return other ? folderTakenMessage(other.serverUrl, normalizeBaseFolder(baseFolder), suggestion) : undefined;
+        };
         const folder = await vscode.window.showInputBox({
             title,
             prompt: folderPrompt(serverUrl),
-            value: current ? current.baseFolder : suggestBaseFolder(serverUrl),
+            value: current && !taken(others, current.baseFolder) ? current.baseFolder : suggestion,
             ignoreFocusOut: true,
             validateInput: value => {
                 try {
                     normalizeBaseFolder(value);
-                    return undefined;
                 }
                 catch (error) {
                     return errorText(error);
                 }
+                return taken(others, value);
             }
         });
 
         if (folder === undefined) {
+            return undefined;
+        }
+
+        // Another window may have set up a server since the folder was asked.
+        const stillTaken = taken(await this.reloadSetups(), folder);
+
+        if (stillTaken) {
+            vscode.window.showErrorMessage(stillTaken);
             return undefined;
         }
 
@@ -580,6 +701,182 @@ class BackupFeature implements vscode.Disposable {
         vscode.window.showInformationMessage(stoppedMessage(root.displaySegments));
     }
 
+    /**
+     * Choose What to Back Up: one list of everything on a server that can be
+     * backed up, ticked where it is backed up now. Newly ticked items are
+     * added and backed up straight away (a first backup still asks before it
+     * commits); unticked items stop being backed up, after one question.
+     */
+    private async chooseCommand(node?: ITreeNode): Promise<void> {
+        const serverUrl = node ? node.serverUrl : await this.pickKnownServer();
+
+        if (!serverUrl) {
+            return;
+        }
+
+        const chosen = await this.askChoices(serverUrl);
+
+        if (!chosen) {
+            return;
+        }
+
+        const changes = backupChoiceChanges(chosen.choices, chosen.picked);
+
+        if (changes.add.length === 0 && changes.stop.length === 0) {
+            flash(choiceAppliedStatus(changes));
+            return;
+        }
+
+        let setup = findSetup(await this.reloadSetups(), serverUrl);
+
+        if (!setup) {
+            // Nothing backed up yet, so nothing to stop: ask where the backup goes first.
+            const session = await this.signIn("manual");
+
+            if (!session) {
+                return;
+            }
+
+            const target = await this.chooseTarget(new GitHubClient(session.accessToken), serverUrl);
+
+            if (!target) {
+                return;
+            }
+
+            setup = { serverUrl, ...target, roots: [] };
+            this.setups = withSetup(await this.reloadSetups(), setup);
+            await this.store.saveBackupSetups(this.setups);
+        }
+
+        if (changes.stop.length > 0) {
+            const answer = await vscode.window.showWarningMessage(
+                stopChoiceQuestion(changes.stop),
+                { modal: true, detail: stopChoiceDetail(changes.stop, changes.add, setup) },
+                STOP_CHOICE_BUTTON
+            );
+
+            if (answer !== STOP_CHOICE_BUTTON) {
+                return;
+            }
+        }
+
+        await this.updateSetup(serverUrl, s => {
+            let next = s;
+
+            for (const root of changes.stop) {
+                next = withoutRoot(next, root.displaySegments);
+            }
+            for (const item of changes.add) {
+                next = withRoot(next, item.displaySegments, item.uri);
+            }
+            return next;
+        });
+
+        this.repaintRows(serverUrl, [...changes.stop.map(r => r.displaySegments), ...changes.add.map(a => a.displaySegments)]);
+        flash(choiceAppliedStatus(changes));
+
+        const current = findSetup(this.setups, serverUrl);
+        const added = current ? current.roots.filter(r => changes.add.some(a => sameSegments(a.displaySegments, r.displaySegments))) : [];
+
+        if (current && added.length > 0) {
+            await this.request({ serverUrl: current.serverUrl, roots: added, mode: "manual" });
+        }
+    }
+
+    /** A server from the Servers list, asking only when there is more than one. */
+    private async pickKnownServer(): Promise<string | undefined> {
+        const servers = (await this.tree.getChildren()).filter(n => n.isServer);
+
+        if (servers.length === 0) {
+            vscode.window.showInformationMessage("Add a Rock server to the Servers list first.");
+            return undefined;
+        }
+        if (servers.length === 1) {
+            return servers[0].serverUrl;
+        }
+
+        const picked = await vscode.window.showQuickPick(
+            servers.map(n => ({ label: serverHost(n.serverUrl), serverUrl: n.serverUrl })),
+            { placeHolder: "Choose the server to choose backups for.", ignoreFocusOut: true }
+        );
+
+        return picked?.serverUrl;
+    }
+
+    /**
+     * The list of items to tick, loaded while it is open. Undefined when the
+     * person closes it or the server could not be listed.
+     */
+    private async askChoices(serverUrl: string): Promise<{ choices: IBackupChoice[]; picked: Set<string> } | undefined> {
+        type ChoiceItem = vscode.QuickPickItem & { key?: string };
+        const pick = vscode.window.createQuickPick<ChoiceItem>();
+
+        pick.title = choiceTitle(serverUrl);
+        pick.placeholder = CHOICE_PLACEHOLDER;
+        pick.canSelectMany = true;
+        pick.ignoreFocusOut = true;
+        pick.matchOnDescription = true;
+        pick.busy = true;
+        pick.enabled = false;
+
+        const closed = new Promise<boolean>(resolve => {
+            pick.onDidAccept(() => resolve(true));
+            pick.onDidHide(() => resolve(false));
+        });
+
+        pick.show();
+
+        try {
+            let choices: IBackupChoice[];
+
+            try {
+                const fetch: FetchChildren = uri => this.api.getChildItems(serverUrl, uri);
+                const [found, setups] = await Promise.all([findBackupCandidates(fetch), this.reloadSetups()]);
+
+                choices = backupChoices(found.candidates, findSetup(setups, serverUrl));
+
+                if (found.unlisted.length > 0) {
+                    vscode.window.showWarningMessage(unlistedMessage(serverUrl, found.unlisted));
+                }
+            }
+            catch (error) {
+                vscode.window.showErrorMessage(`Magnus could not list the items on ${serverHost(serverUrl)}: ${errorText(error)}`);
+                return undefined;
+            }
+
+            if (choices.length === 0) {
+                vscode.window.showInformationMessage(CHOICE_NOTHING_FOUND_MESSAGE);
+                return undefined;
+            }
+
+            const separator = (vscode.QuickPickItemKind as typeof vscode.QuickPickItemKind | undefined)?.Separator;
+            const items: ChoiceItem[] = [];
+            let group: string | null = null;
+
+            for (const choice of choices) {
+                if (separator !== undefined && choice.kind !== group) {
+                    items.push({ label: backupKindLabel(choice.kind), kind: separator });
+                }
+                group = choice.kind;
+                items.push({ label: choiceLabel(choice), description: choiceDescription(choice), key: choice.key });
+            }
+
+            pick.items = items;
+            pick.selectedItems = items.filter(i => i.key !== undefined && choices.some(c => c.key === i.key && c.picked));
+            pick.busy = false;
+            pick.enabled = true;
+
+            if (!await closed) {
+                return undefined;
+            }
+
+            return { choices, picked: new Set(pick.selectedItems.flatMap(i => (i.key === undefined ? [] : [i.key]))) };
+        }
+        finally {
+            pick.dispose();
+        }
+    }
+
     /** One server from a list, asking only when there is more than one. */
     private async pickServer(setups: IBackupServerSetup[], placeHolder: string): Promise<IBackupServerSetup | undefined> {
         if (setups.length === 0) {
@@ -626,10 +923,19 @@ class BackupFeature implements vscode.Disposable {
             clearTimeout(previous);
         }
 
-        const wait = quietPeriodMs(vscode.workspace.getConfiguration("magnus.backup").get("quietMinutes"));
+        // Each push restarts the quiet period, so a run of pushes becomes one
+        // commit, but the first push of the run never waits past the longest wait.
+        const settings = vscode.workspace.getConfiguration("magnus.backup");
+        const now = Date.now();
+        const first = this.firstPushAt.get(key) ?? now;
+
+        this.firstPushAt.set(key, first);
+
+        const wait = pushWaitMs(first, now, quietPeriodMs(settings.get("quietMinutes")), longestWaitMs(settings.get("longestWaitMinutes")));
 
         this.timers.set(key, setTimeout(() => {
             this.timers.delete(key);
+            this.firstPushAt.delete(key);
             void this.automaticRun(serverUrl);
         }, wait));
     }
@@ -642,7 +948,20 @@ class BackupFeature implements vscode.Disposable {
         const setup = findSetup(await this.reloadSetups(), serverUrl);
 
         if (setup && setup.roots.length > 0) {
-            await this.request({ serverUrl: setup.serverUrl, roots: setup.roots, mode: "automatic" });
+            const status = await this.request({ serverUrl: setup.serverUrl, roots: setup.roots, mode: "automatic" });
+
+            // The wait after a push can end hours later, with the lid closed or on
+            // another network. A failure then is handled like a failed background
+            // check: logged, retried quietly, and told only to a person at work.
+            // The pushes stay in the journal, so the next run that works commits them.
+            if (status.kind === "failed") {
+                const retryAt = status.error instanceof GitHubError ? status.error.retryAt : undefined;
+
+                await this.checkFailed(setup.serverUrl, describeCheckFailure(status.error), this.checkInterval(), retryAt, false);
+            }
+            else if (status.kind === "finished") {
+                this.checkSucceeded(setup.serverUrl, false);
+            }
         }
     }
 
@@ -700,18 +1019,51 @@ class BackupFeature implements vscode.Disposable {
     }
 
     /**
+     * The person did something with Magnus in this window: opened or saved a
+     * file from a server, pushed, or used a backup command. A failure streak
+     * is mentioned only while this is recent, and during a streak it also
+     * retries the check ahead of the back-off, so they hear whether it is
+     * still failing now rather than whether it failed while they were away.
+     * A backup the person starts reaches the server itself, so it passes
+     * `retry: false`.
+     */
+    public noteUserActivity(options: { retry?: boolean } = {}): void {
+        const now = Date.now();
+
+        this.lastActivityAt = now;
+
+        if (this.disposed || options.retry === false) {
+            return;
+        }
+        for (const setup of this.setups) {
+            const state = this.watch.get(normalizeServer(setup.serverUrl));
+
+            if (state && setup.roots.length > 0 && retryOnActivity(state, now)) {
+                void this.backgroundCheck(setup.serverUrl, "tick", { ignoreBackoff: true });
+            }
+        }
+    }
+
+    /**
      * One background check of a server. The start-up check always compares
      * fingerprints once; a periodic tick first asks for each item's stamp and
      * runs only for items whose stamp moved or could not be told.
+     *
+     * A failure never stops the checks and never shows a message by itself:
+     * it is logged, the next check waits longer, and the person is told once
+     * per streak, only while they are using Magnus. `asked` is a person
+     * pressing Try Again, who hears the outcome either way.
      */
-    private async backgroundCheck(serverUrl: string, kind: "start" | "tick"): Promise<void> {
-        try {
-            if (this.disposed) {
-                return;
-            }
+    private async backgroundCheck(serverUrl: string, kind: "start" | "tick", options: { ignoreBackoff?: boolean; asked?: boolean } = {}): Promise<void> {
+        const server = normalizeServer(serverUrl);
 
+        if (this.disposed || this.checking.has(server)) {
+            return;
+        }
+
+        this.checking.add(server);
+        try {
             const setup = findSetup(await this.reloadSetups(), serverUrl);
-            const server = normalizeServer(serverUrl);
             const state = this.watch.get(server) ?? FRESH_WATCH;
             const verdict = checkVerdict({
                 state,
@@ -719,10 +1071,15 @@ class BackupFeature implements vscode.Disposable {
                 disposed: this.disposed,
                 hasSession: this.sessions.has(server),
                 hasItems: !!setup && setup.roots.length > 0,
-                busy: !!setup && (this.queue.isBusy(queueKey(setup)) || this.waitingAutomatic.has(server))
+                // A quiet period after a push is waiting: its run will back this server up, and checking now would split the commit.
+                busy: !!setup && (this.queue.isBusy(queueKey(setup)) || this.waitingAutomatic.has(server) || (!options.asked && this.timers.has(server))),
+                ignoreBackoff: options.ignoreBackoff || options.asked
             });
 
             if (verdict !== "check" || !setup) {
+                if (options.asked && verdict === "busy") {
+                    flash(checkBusyStatus(serverUrl));
+                }
                 return;
             }
 
@@ -732,32 +1089,78 @@ class BackupFeature implements vscode.Disposable {
                 return;
             }
 
-            const roots = kind === "start" ? setup.roots : await this.rootsWithChanges(setup.serverUrl, setup.roots);
+            const changes = kind === "start" ? null : await this.rootsWithChanges(setup.serverUrl, setup.roots);
 
-            if (roots.length === 0 || this.disposed) {
+            if (this.disposed) {
+                return;
+            }
+            if (changes !== null && changes.length === 0) {
+                // Every item answered: the server is reachable and nothing changed.
+                this.checkSucceeded(setup.serverUrl, options.asked);
                 return;
             }
 
-            const status = await this.request({ serverUrl: setup.serverUrl, roots, mode: "background" });
+            const status = await this.request({ serverUrl: setup.serverUrl, roots: changes ?? setup.roots, mode: "background" });
 
             if (status.kind === "finished") {
-                this.watch.set(server, afterBackgroundSuccess());
+                this.checkSucceeded(setup.serverUrl, options.asked);
             }
             else if (status.kind === "failed") {
                 const retryAt = status.error instanceof GitHubError ? status.error.retryAt : undefined;
-                const next = afterBackgroundFailure(this.watch.get(server) ?? FRESH_WATCH, Date.now(), interval ?? DEFAULT_CHECK_MINUTES * 60 * 1000, retryAt);
 
-                this.watch.set(server, next.state);
-                console.warn("Magnus: a background backup failed", status.error);
-
-                if (next.warn && !this.disposed) {
-                    void vscode.window.showWarningMessage(backgroundStoppedMessage(setup.serverUrl, backupErrorMessage(status.error, status.target)));
-                }
+                await this.checkFailed(setup.serverUrl, describeCheckFailure(status.error), interval, retryAt, options.asked);
             }
         }
         catch (error) {
             console.error("Magnus: the background backup check failed unexpectedly", error);
         }
+        finally {
+            this.checking.delete(server);
+        }
+    }
+
+    private checkSucceeded(serverUrl: string, asked: boolean | undefined): void {
+        const server = normalizeServer(serverUrl);
+        const wasTold = this.watch.get(server)?.told ?? false;
+
+        this.watch.set(server, afterBackgroundSuccess());
+
+        if (asked || wasTold) {
+            flash(backgroundRecoveredStatus(serverUrl));
+        }
+    }
+
+    /** Log a failed check, push the next one back, and tell the person only if `shouldTellStreak` says so. */
+    private async checkFailed(serverUrl: string, failure: ICheckFailure, interval: number | null, retryAt: Date | null | undefined, asked: boolean | undefined): Promise<void> {
+        const server = normalizeServer(serverUrl);
+        const now = Date.now();
+        const next = afterBackgroundFailure(this.watch.get(server) ?? FRESH_WATCH, now, interval ?? DEFAULT_CHECK_MINUTES * 60 * 1000, retryAt);
+        const entry = checkLogEntry(serverHost(serverUrl), failure, new Date(now));
+
+        console.warn(checkLogLine(entry));
+        try {
+            await this.store.writeCheckLog(serverUrl, serializeCheckLog(appendCheckLog(parseCheckLog(await this.store.readCheckLog(serverUrl)), entry)));
+        }
+        catch (error) {
+            console.warn("Magnus: could not write the log of failed backup checks", error);
+        }
+
+        const tell = asked || shouldTellStreak(next, { now, focused: vscode.window.state.focused, lastActivityAt: this.lastActivityAt });
+
+        this.watch.set(server, tell ? markStreakTold(next) : next);
+
+        if (!tell || this.disposed) {
+            return;
+        }
+
+        const message = backgroundFailingMessage(serverUrl, failure.reason, next.firstFailureAt !== null ? new Date(next.firstFailureAt) : null);
+
+        void vscode.window.showWarningMessage(message, TRY_AGAIN).then(answer => {
+            if (answer === TRY_AGAIN) {
+                void this.backgroundCheck(serverUrl, "tick", { asked: true });
+                this.noteUserActivity({ retry: false });
+            }
+        });
     }
 
     /** The roots whose stamp moved since their last completed backup, or could not be told. */
@@ -943,8 +1346,14 @@ class BackupFeature implements vscode.Disposable {
                     }
                     return { kind: "skipped" };
                 }
-                if (request.mode !== "background") {
-                    vscode.window.showErrorMessage(backupErrorMessage(error, target));
+                if (request.mode === "manual") {
+                    // A person asked: say so now, and offer to run it again. A run that
+                    // started by itself after a push fails quietly, as a background check does.
+                    void vscode.window.showErrorMessage(backupErrorMessage(error, target), TRY_AGAIN).then(answer => {
+                        if (answer === TRY_AGAIN) {
+                            void this.request(request);
+                        }
+                    });
                 }
                 return { kind: "failed", error, target };
             }
@@ -964,10 +1373,9 @@ class BackupFeature implements vscode.Disposable {
             }
         }
         else {
-            status = await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Window, title: "Magnus backup" },
-                progress => work(message => progress.report({ message }), () => this.disposed)
-            );
+            // A run nobody asked for shows nothing while it works: the status
+            // bar holds only the mode item.
+            status = await work(() => undefined, () => this.disposed);
         }
 
         return status;
@@ -1149,6 +1557,7 @@ class BackupFeature implements vscode.Disposable {
             if (request.node) {
                 this.tree.repaint(request.node);
             }
+            this.repaintRows(serverUrl, located.flatMap(r => [r.displaySegments, r.root.displaySegments]));
         };
 
         if (result.outcome === "committed" || result.outcome === "up-to-date") {
@@ -1166,17 +1575,8 @@ class BackupFeature implements vscode.Disposable {
                 }
                 await recordRun();
 
-                if (request.mode === "automatic") {
-                    flash(committedStatus(target));
-                }
-                else if (request.mode === "background") {
-                    const status = backgroundCommittedStatus(serverUrl, result);
-
-                    if (status) {
-                        flash(status);
-                    }
-                }
-                else {
+                // A backup nobody asked for says nothing when it works.
+                if (request.mode === "manual") {
                     const open = "Open on GitHub";
                     const last = result.commits[result.commits.length - 1];
 
@@ -1191,7 +1591,7 @@ class BackupFeature implements vscode.Disposable {
             }
             case "up-to-date":
                 await recordRun();
-                if (request.mode !== "background") {
+                if (request.mode === "manual") {
                     flash(UP_TO_DATE_MESSAGE);
                 }
                 this.reportConflicts(request, target, result.conflicts);

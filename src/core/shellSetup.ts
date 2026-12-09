@@ -105,3 +105,41 @@ export function planShellSetup(input: ShellSetupInput): ShellSetupPlan {
 export function candidateProfiles(home: string): string[] {
     return [".zshenv", ".bashrc", ".bash_profile", ".profile", ".config/fish/conf.d/magnus.fish"].map(name => join(home, name));
 }
+
+/**
+ * The two small files that start the `magnus` command: one for Mac and Linux,
+ * one for Windows. Each runs the bundled command on Node when there is one,
+ * and on the runtime VS Code ships otherwise.
+ *
+ * The Windows file keeps `%*` out of any bracketed block, where an argument
+ * holding a bracket would end the block early, and uses `setlocal` so the
+ * variable it sets does not stay behind in the person's terminal.
+ */
+export function commandShims(cli: string, runtime: string): { unixShim: string; windowsShim: string } {
+    const forBatch = (path: string): string => path.replace(/%/g, "%%");
+    const unixShim = [
+        "#!/bin/sh",
+        "# Written by the Magnus extension each time VS Code starts.",
+        "if command -v node >/dev/null 2>&1; then",
+        `  exec node "${cli}" "$@"`,
+        "fi",
+        `ELECTRON_RUN_AS_NODE=1 exec "${runtime}" "${cli}" "$@"`,
+        ""
+    ].join("\n");
+    const windowsShim = [
+        "@echo off",
+        "rem Written by the Magnus extension each time VS Code starts.",
+        "setlocal",
+        "where node >nul 2>nul",
+        "if errorlevel 1 goto noNode",
+        `node "${forBatch(cli)}" %*`,
+        "exit /b %ERRORLEVEL%",
+        ":noNode",
+        "set ELECTRON_RUN_AS_NODE=1",
+        `"${forBatch(runtime)}" "${forBatch(cli)}" %*`,
+        "exit /b %ERRORLEVEL%",
+        ""
+    ].join("\r\n");
+
+    return { unixShim, windowsShim };
+}

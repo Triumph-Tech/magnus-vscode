@@ -14,7 +14,21 @@ Magnus allows you to directly edit content hosted in Rock. This is especially us
 
 # Editing
 
-Right-click a Rock content node in the Magnus tree to edit it inline; changes save straight to the server through a virtual filesystem.
+Click a file in the Magnus tree to open it. Files are read straight from the server; nothing is kept on your computer.
+
+Each server is in one of two modes. In **Review mode**, the default, saving holds your change as a pending change in the **Pending** view, where you can see what changed and push it when you are ready. Nothing is live until you push it. In **Direct mode**, saving writes straight to the server. **Undo Last Push** puts back what a push replaced.
+
+# AI Agents
+
+AI agents can read and change your Rock content through Magnus. Their changes wait in the **Pending** view like your own, and nothing is live until you push it. There is no way for an agent to push, delete or sign in.
+
+Magnus offers its tools to agents through the Model Context Protocol (MCP), a standard most agents support. In the **Pending** view, click **Copy Setup for AI Agents** and add what it copies to your agent's list of MCP servers. On versions of VS Code that support it, the agent built into VS Code has the Magnus tools without any setup.
+
+Agents that run commands can also use the `magnus` command line tool. Run `magnus help agents` to see how.
+
+# Backup to GitHub
+
+Magnus can copy chosen items to a GitHub repository, by hand or shortly after each push.
 
 # Getting Started
 

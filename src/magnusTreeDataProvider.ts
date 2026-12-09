@@ -100,6 +100,15 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
             contextValue: this.getContextValue(element)
         };
 
+        const note = this.describeBackup?.(element);
+
+        if (note) {
+            if (note.description !== "") {
+                node.description = typeof node.description === "string" && node.description !== "" ? `${node.description} \u00b7 ${note.description}` : note.description;
+            }
+            node.tooltip = typeof node.tooltip === "string" && node.tooltip !== "" ? `${node.tooltip}\n\n${note.tooltip}` : note.tooltip;
+        }
+
         const hasOpenCommand = element.itemDescriptor.disableOpenFile !== true
             && !element.itemDescriptor.isFolder
             && (element.itemDescriptor.uri || element.isServer);
@@ -304,11 +313,13 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
 
         // Markers other features add, such as Backup to GitHub. Each ends
         // in "_" like the ones above. A nicety: it never breaks a row.
-        try {
-            context = `${context}${this.contextMarkers?.(node) ?? ""}`;
-        }
-        catch (error) {
-            console.error("Magnus: could not work out a row's menu markers", error);
+        for (const markers of this.markerSources) {
+            try {
+                context = `${context}${markers(node)}`;
+            }
+            catch (error) {
+                console.error("Magnus: could not work out a row's menu markers", error);
+            }
         }
 
         return context;
@@ -963,19 +974,51 @@ export class MagnusTreeDataProvider implements vscode.Disposable, vscode.TreeDat
     public contentGate?: {
         /** The held version to show in place of the server's, if any. */
         read(resource: vscode.Uri, contentUrl: string): Promise<Uint8Array | null>;
-        /** True when the save was held and must not reach the server. */
+        /**
+         * True when the gate took care of the save, by holding it or by
+         * writing it itself, so it must not be written here as well.
+         */
         write(resource: vscode.Uri, contentUrl: string, content: Uint8Array): Promise<boolean>;
     };
 
     /**
-     * Extra context value markers for a row, from another feature. Called
-     * while the row is drawn, so it must answer at once from memory.
+     * Backup to GitHub sets this to put grey words beside a backed up item
+     * and add to its tooltip. Called while a row is drawn, so it must answer
+     * at once from memory.
      */
-    public contextMarkers?: (node: ITreeNode) => string;
+    public describeBackup?: (node: ITreeNode) => { description: string; tooltip: string } | undefined;
+
+    private readonly markerSources: ((node: ITreeNode) => string)[] = [];
+
+    /**
+     * Add extra context value markers for rows, from another feature, such
+     * as Backup to GitHub or Undo Last Push. Called while a row is drawn, so
+     * it must answer at once from memory. Dispose the result to stop.
+     */
+    public addContextMarkers(markers: (node: ITreeNode) => string): vscode.Disposable {
+        this.markerSources.push(markers);
+
+        return new vscode.Disposable(() => {
+            const index = this.markerSources.indexOf(markers);
+
+            if (index !== -1) {
+                this.markerSources.splice(index, 1);
+            }
+        });
+    }
 
     /** Draw rows again, for example after their menu markers changed. With no node, every row. */
     public repaint(node?: ITreeNode): void {
         this.didChangeTreeData.fire(node);
+    }
+
+    /** Draw one loaded row again, by its resource. Does nothing for a row the tree has not loaded. */
+    public repaintResource(resource: vscode.Uri): void {
+        const node = this.treeNodeTable[resource.toString()];
+
+        if (node) {
+            this.didChangeTreeData.fire(node);
+        }
     }
 
     /**

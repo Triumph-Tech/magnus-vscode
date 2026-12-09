@@ -95,14 +95,34 @@ export function backgroundCommittedStatus(serverUrl: string, result: Extract<Bac
     return changes === 0 ? undefined : `Backed up ${plural(changes, "change", "changes")} from ${serverHost(serverUrl)}.`;
 }
 
-/**
- * The single warning after background checks for a server failed three times
- * in a row. `lastProblem` is the plain message for the last failure.
- */
-export function backgroundStoppedMessage(serverUrl: string, lastProblem: string): string {
-    const problem = lastProblem.trim() === "" ? "" : ` The last problem was: ${lastProblem.trim().replace(/\.?$/, ".")}`;
+/** The button on a failure message that runs the backup or the check again. */
+export const TRY_AGAIN = "Try Again";
 
-    return `Magnus stopped checking ${serverHost(serverUrl)} for changes to back up, because the last 3 tries failed.${problem} To try again, run Magnus: Back Up Now from the Command Palette. The checks also start again when this window is reloaded.`;
+/** A time of day for messages, such as "9:05 AM", in the person's own format. */
+export function timeOfDay(when: Date): string {
+    return when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+/**
+ * The one message for a streak of failed background checks, shown only while
+ * the person is using Magnus. `reason` is the short sentence from
+ * `describeCheckFailure`; `firstFailedAt` is when the streak began.
+ */
+export function backgroundFailingMessage(serverUrl: string, reason: string, firstFailedAt: Date | null, formatTime: (when: Date) => string = timeOfDay): string {
+    const why = reason.trim() === "" ? "" : ` ${reason.trim().replace(/\.?$/, ".")}`;
+    const since = firstFailedAt ? ` The first failed check was at ${formatTime(firstFailedAt)}.` : "";
+
+    return `Magnus could not check ${serverHost(serverUrl)} for backup changes.${why} Backups will keep retrying.${since}`;
+}
+
+/** A status bar line once a server that failed its checks answers again. */
+export function backgroundRecoveredStatus(serverUrl: string): string {
+    return `Magnus reached ${serverHost(serverUrl)} again. Backup checks are back to normal.`;
+}
+
+/** A status bar line when Try Again finds a backup of the server already running. */
+export function checkBusyStatus(serverUrl: string): string {
+    return `A backup of ${serverHost(serverUrl)} is already running. Try again when it finishes.`;
 }
 
 /** Files the backup left alone because a person put them there. */
@@ -169,6 +189,38 @@ export function stopConfirmation(displaySegments: readonly string[], target: IBa
 
 export function stoppedMessage(displaySegments: readonly string[]): string {
     return `${displaySegments[displaySegments.length - 1]} is no longer backed up. Its files are still in the repository.`;
+}
+
+/**
+ * Why a folder cannot be used: another server already backs up into it, in
+ * the same repository and branch, and the two would overwrite each other.
+ */
+export function folderTakenMessage(otherServerUrl: string, folder: string, suggestion?: string): string {
+    const where = folder === "" ? "the top of the repository" : `the folder ${folder}`;
+    const instead = suggestion ? `, such as ${suggestion}` : "";
+
+    return `${serverHost(otherServerUrl)} already backs up into ${where} on this branch. Choose another folder${instead}, so the two servers stay apart.`;
+}
+
+/**
+ * The grey words beside a backed up item in the Servers list, and what its
+ * tooltip adds: where the backup goes and when it last ran from this computer.
+ */
+export function backupRowNote(
+    target: IBackupTarget,
+    backedUpAt: string | null,
+    formatTime: (iso: string) => string = iso => new Date(iso).toLocaleString()
+): { description: string; tooltip: string } {
+    const where = target.baseFolder === "" ? "at the top of the repository" : `in the folder ${target.baseFolder}`;
+    const when = backedUpAt === null
+        ? "Not backed up from this computer yet."
+        : `Last backed up ${formatTime(backedUpAt)}.`;
+
+    return {
+        // No words on the row: they crowded it. The hover says where the backup goes.
+        description: "",
+        tooltip: `Backed up to ${repoName(target)} on the branch ${target.branch}, ${where}.\n${when}`
+    };
 }
 
 export function busyMessage(target: IBackupTarget): string {

@@ -29,13 +29,29 @@ describe("commit subjects", () => {
             units: { singular: "page", plural: "pages", keyOf: path => path.split("/")[4] ?? null }
         });
 
-        expect(message.split("\n")[0]).toBe("Magnus push: rock.example.org App - Jays Junkyard, 3 pages (6 files)");
+        expect(message.split("\n")[0]).toBe("Magnus push: App - Jays Junkyard (rock.example.org), 3 pages");
     });
 
     it("counts files only when no units are given", () => {
         const message = developerCommitMessage({ host: "h", scope: "S", files: [{ path: "a.lava", kind: "added" }] });
 
-        expect(message.split("\n")[0]).toBe("Magnus push: h S, 1 file");
+        expect(message.split("\n")[0]).toBe("Magnus push: S (h), 1 file");
+    });
+
+    it("names only the items the pushed files belong to", () => {
+        const scopes = [
+            { name: "Kitchen Sink", prefix: "Mobile Apps/Kitchen Sink", first: false },
+            { name: "Rock Mobile", prefix: "Mobile Apps/Rock Mobile", first: false },
+            { name: "Shortcodes", prefix: "Shortcodes", first: false }
+        ];
+        const message = developerCommitMessage({
+            host: "example.org",
+            scope: "Kitchen Sink and 2 more",
+            files: [{ path: "Mobile Apps/Rock Mobile/Styles/styles.css", kind: "changed" }],
+            scopes
+        });
+
+        expect(message.split("\n")[0]).toBe("Magnus push: Rock Mobile (example.org), 1 file");
     });
 
     it("shortens a long scope to keep the subject within the limit", () => {
@@ -47,7 +63,7 @@ describe("commit subjects", () => {
         const subject = message.split("\n")[0];
 
         expect(subject.length).toBeLessThanOrEqual(MAX_SUBJECT_LENGTH);
-        expect(subject).toMatch(/^Magnus push: rock\.example\.org A very long.*…, 2 files$/);
+        expect(subject).toMatch(/^Magnus push: A very long.*… \(rock\.example\.org\), 2 files$/);
     });
 
     it("lists the catch-up counts, skipping zeros", () => {

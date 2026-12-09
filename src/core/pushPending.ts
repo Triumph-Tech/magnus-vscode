@@ -8,6 +8,8 @@
 
 import { classifyPush, fingerprint, proposedBytes } from "./pendingDecisions";
 import { PendingStore } from "./pendingStore";
+import { UndoRecord } from "./undoHistory";
+import { rememberWrite } from "./undoWrite";
 
 export type PushDeps = {
     store: PendingStore;
@@ -21,6 +23,8 @@ export type PushDeps = {
      */
     confirmStale(displayPath: string): Promise<boolean>;
     now(): Date;
+    /** Told when the write could not be remembered for Undo. The push still counts. */
+    log?(error: unknown): void;
 };
 
 export type PushResult =
@@ -30,8 +34,12 @@ export type PushResult =
     | { kind: "already-applied" }
     /** The file changed on the server and the person did not overwrite it. */
     | { kind: "declined" }
-    /** Written. `storedDifferently` means the server did not keep the exact bytes. */
-    | { kind: "pushed"; storedDifferently: boolean };
+    /**
+     * Written. `storedDifferently` means the server did not keep the exact
+     * bytes. `undo` is the record that can put back what was replaced, when
+     * one was kept.
+     */
+    | { kind: "pushed"; storedDifferently: boolean; undo: UndoRecord | null };
 
 export async function pushPending(id: string, deps: PushDeps): Promise<PushResult> {
     const record = await deps.store.readPending(id);
@@ -42,7 +50,8 @@ export async function pushPending(id: string, deps: PushDeps): Promise<PushResul
 
     const proposed = proposedBytes(record);
     const proposedPrint = fingerprint(proposed);
-    const decision = classifyPush(record.baseFingerprint, fingerprint(await deps.read(record.contentUrl)), proposedPrint);
+    const live = await deps.read(record.contentUrl);
+    const decision = classifyPush(record.baseFingerprint, fingerprint(live), proposedPrint);
 
     if (decision === "already-applied") {
         await deps.store.removePending(record.id);
@@ -56,7 +65,8 @@ export async function pushPending(id: string, deps: PushDeps): Promise<PushResul
     // If the write throws, the pending change stays exactly as it was.
     await deps.write(record.contentUrl, proposed);
 
-    const storedPrint = fingerprint(await deps.read(record.contentUrl));
+    const stored = await deps.read(record.contentUrl);
+    const storedPrint = fingerprint(stored);
 
     await deps.store.appendJournal(record.serverUrl, {
         at: deps.now().toISOString(),
@@ -68,5 +78,16 @@ export async function pushPending(id: string, deps: PushDeps): Promise<PushResul
     });
     await deps.store.removePending(record.id);
 
-    return { kind: "pushed", storedDifferently: storedPrint !== proposedPrint };
+    const undo = await rememberWrite(deps.store, {
+        serverUrl: record.serverUrl,
+        contentUrl: record.contentUrl,
+        displayPath: record.displayPath,
+        displayPathKnown: record.displayPathKnown,
+        previous: live,
+        written: stored,
+        source: "push",
+        note: record.note
+    }, deps.now(), deps.log);
+
+    return { kind: "pushed", storedDifferently: storedPrint !== proposedPrint, undo };
 }

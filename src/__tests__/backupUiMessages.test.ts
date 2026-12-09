@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
     backgroundCommittedStatus,
-    backgroundStoppedMessage,
+    backgroundFailingMessage,
+    backgroundRecoveredStatus,
     backupErrorMessage,
+    checkBusyStatus,
     commitWebUrl,
     committedMessage,
     confirmationDetail,
@@ -37,7 +39,9 @@ describe("messages for people", () => {
             rootMissingMessage("https://rock.example.org", ["Mobile Apps", "Main App"]),
             stopConfirmation(["Mobile Apps", "Main App"], TARGET),
             backgroundCommittedStatus("https://rock.example.org", committedFixture([{ added: 1, changed: 1, removed: 0 }]))!,
-            backgroundStoppedMessage("https://rock.example.org", backupErrorMessage(new GitHubError("network", "x"), TARGET, NOW)),
+            backgroundFailingMessage("https://rock.example.org", "The server refused the request (403).", NOW),
+            backgroundRecoveredStatus("https://rock.example.org"),
+            checkBusyStatus("https://rock.example.org"),
             ...(["unauthorized", "forbidden", "rejected", "not-found", "conflict", "rate-limited", "network", "not-fast-forward", "server"] as const)
                 .map(kind => gitHubErrorMessage(new GitHubError(kind, "x", null, "Some message."), TARGET, NOW))
         );
@@ -142,10 +146,22 @@ describe("after a background check", () => {
         expect(backgroundCommittedStatus("https://rock.example.org", committedFixture([{ added: 0, changed: 0, removed: 0 }]))).toBeUndefined();
     });
 
-    it("warns once, in plain words, when the checks stop", () => {
-        expect(backgroundStoppedMessage("https://rock.example.org", "Magnus could not reach GitHub. Check your internet connection and try again")).toBe(
-            "Magnus stopped checking rock.example.org for changes to back up, because the last 3 tries failed. The last problem was: Magnus could not reach GitHub. Check your internet connection and try again. To try again, run Magnus: Back Up Now from the Command Palette. The checks also start again when this window is reloaded."
+    it("says in plain words that the checks failed and will keep retrying, with when it began", () => {
+        expect(backgroundFailingMessage("https://rock.example.org", "The server refused the request (403).", NOW, () => "9:05 AM")).toBe(
+            "Magnus could not check rock.example.org for backup changes. The server refused the request (403). Backups will keep retrying. The first failed check was at 9:05 AM."
         );
+        expect(backgroundFailingMessage("https://rock.example.org", "The server could not be reached", null)).toBe(
+            "Magnus could not check rock.example.org for backup changes. The server could not be reached. Backups will keep retrying."
+        );
+    });
+
+    it("never sends the person to the Command Palette", () => {
+        expect(backgroundFailingMessage("https://rock.example.org", "x", NOW)).not.toMatch(/Command Palette/);
+    });
+
+    it("says in the status bar when the server answers again", () => {
+        expect(backgroundRecoveredStatus("https://rock.example.org")).toBe("Magnus reached rock.example.org again. Backup checks are back to normal.");
+        expect(checkBusyStatus("https://rock.example.org")).toBe("A backup of rock.example.org is already running. Try again when it finishes.");
     });
 });
 

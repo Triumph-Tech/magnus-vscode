@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { IBackupPlan } from "../core/backup/backupPlan";
 import { IBackupServerSetup, parseBackupSetups, serializeBackupSetups, withBackedUp, withRoot, withTarget } from "../core/backup/backupSetup";
 import {
+    ACTIVE_WINDOW_MS,
+    ACTIVITY_RETRY_GAP_MS,
     afterBackgroundFailure,
     afterBackgroundSuccess,
     checkIntervalMs,
@@ -10,21 +12,31 @@ import {
     conflictSituation,
     FRESH_WATCH,
     ICheckContext,
+    isActivelyUsing,
     itemNeedsRun,
+    IWatchState,
     lockDecision,
     lockIsLive,
     lockTtlMs,
+    markStreakTold,
     MAX_LOCK_TTL_MS,
+    MAX_RETRY_DELAY_MS,
     missingSituation,
     noteReport,
     forgetReports,
     parseCheckLock,
     ReportMemory,
+    retryDelayMs,
+    retryOnActivity,
     reviewSituation,
-    serializeCheckLock
+    serializeCheckLock,
+    shouldTellStreak,
+    TELL_AFTER_FAILURES,
+    TELL_AFTER_MS
 } from "../core/backup/backupWatch";
 
 const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
 const SERVER = "https://rock.example.org";
 const STAMP = { stamp: "2026-12-04T10:00:00Z", itemCount: 120 };
 
@@ -79,49 +91,140 @@ describe("whether a check goes ahead", () => {
         expect(checkVerdict({ ...ready, busy: true })).toBe("busy");
     });
 
-    it("waits out a back-off and stays stopped after repeated failures", () => {
-        expect(checkVerdict({ ...ready, state: { failures: 1, retryAt: 2000, stopped: false } })).toBe("backing-off");
-        expect(checkVerdict({ ...ready, now: 2000, state: { failures: 1, retryAt: 2000, stopped: false } })).toBe("check");
-        expect(checkVerdict({ ...ready, now: 99999, state: { failures: 3, retryAt: 0, stopped: true } })).toBe("stopped");
+    it("waits out a back-off, and never stops for good", () => {
+        const backingOff = { ...FRESH_WATCH, failures: 1, retryAt: 2000 };
+
+        expect(checkVerdict({ ...ready, state: backingOff })).toBe("backing-off");
+        expect(checkVerdict({ ...ready, now: 2000, state: backingOff })).toBe("check");
+
+        let state = FRESH_WATCH;
+
+        for (let i = 0; i < 50; i++) {
+            state = afterBackgroundFailure(state, i * HOUR, 30 * MINUTE);
+        }
+        expect(checkVerdict({ ...ready, now: state.retryAt, state })).toBe("check");
+    });
+
+    it("skips the back-off when a person asks or is using Magnus", () => {
+        expect(checkVerdict({ ...ready, ignoreBackoff: true, state: { ...FRESH_WATCH, failures: 4, retryAt: 99999 } })).toBe("check");
+        expect(checkVerdict({ ...ready, ignoreBackoff: true, busy: true })).toBe("busy");
     });
 });
 
 describe("backing off after failures", () => {
-    it("waits at least one interval after a failure", () => {
-        const { state, warn } = afterBackgroundFailure(FRESH_WATCH, 1000, 30 * MINUTE);
+    it("waits one interval after the first failure and notes when the streak began", () => {
+        expect(afterBackgroundFailure(FRESH_WATCH, 1000, 30 * MINUTE)).toEqual({
+            failures: 1,
+            retryAt: 1000 + 30 * MINUTE,
+            firstFailureAt: 1000,
+            lastFailureAt: 1000,
+            told: false
+        });
+    });
 
-        expect(state).toEqual({ failures: 1, retryAt: 1000 + 30 * MINUTE, stopped: false });
-        expect(warn).toBe(false);
+    it("doubles the wait with each failure, up to an hour", () => {
+        expect([1, 2, 3, 4, 5, 6, 30].map(n => retryDelayMs(n, 5 * MINUTE) / MINUTE)).toEqual([5, 10, 20, 40, 60, 60, 60]);
+        expect([1, 2, 3].map(n => retryDelayMs(n, 30 * MINUTE) / MINUTE)).toEqual([30, 60, 60]);
+        expect(MAX_RETRY_DELAY_MS).toBe(60 * MINUTE);
+    });
+
+    it("never shortens an interval longer than the cap", () => {
+        expect(retryDelayMs(1, 2 * HOUR)).toBe(2 * HOUR);
+        expect(retryDelayMs(5, 2 * HOUR)).toBe(2 * HOUR);
     });
 
     it("waits longer when GitHub said when to retry", () => {
         const retryAt = new Date(1000 + 90 * MINUTE);
 
-        expect(afterBackgroundFailure(FRESH_WATCH, 1000, 30 * MINUTE, retryAt).state.retryAt).toBe(retryAt.getTime());
-        expect(afterBackgroundFailure(FRESH_WATCH, 1000, 30 * MINUTE, new Date(0)).state.retryAt).toBe(1000 + 30 * MINUTE);
+        expect(afterBackgroundFailure(FRESH_WATCH, 1000, 30 * MINUTE, retryAt).retryAt).toBe(retryAt.getTime());
+        expect(afterBackgroundFailure(FRESH_WATCH, 1000, 30 * MINUTE, new Date(0)).retryAt).toBe(1000 + 30 * MINUTE);
     });
 
-    it("stops after three failures in a row and warns exactly once", () => {
-        let state = FRESH_WATCH;
-        const warnings: boolean[] = [];
+    it("keeps the first failure's time and the told flag through a streak", () => {
+        let state = afterBackgroundFailure(FRESH_WATCH, 1000, MINUTE);
 
-        for (let i = 0; i < 5; i++) {
-            const next = afterBackgroundFailure(state, i, MINUTE);
+        state = markStreakTold(afterBackgroundFailure(state, 5000, MINUTE));
+        state = afterBackgroundFailure(state, 9000, MINUTE);
 
-            state = next.state;
-            warnings.push(next.warn);
-        }
-
-        expect(state.stopped).toBe(true);
-        expect(warnings).toEqual([false, false, true, false, false]);
+        expect(state.failures).toBe(3);
+        expect(state.firstFailureAt).toBe(1000);
+        expect(state.lastFailureAt).toBe(9000);
+        expect(state.told).toBe(true);
     });
 
-    it("starts afresh after a run that finished", () => {
-        const failed = afterBackgroundFailure(afterBackgroundFailure(FRESH_WATCH, 0, MINUTE).state, 0, MINUTE).state;
+    it("starts afresh after a check that worked, clearing the streak and the told flag", () => {
+        const failed = markStreakTold(afterBackgroundFailure(afterBackgroundFailure(FRESH_WATCH, 0, MINUTE), 0, MINUTE));
 
         expect(failed.failures).toBe(2);
         expect(afterBackgroundSuccess()).toEqual(FRESH_WATCH);
-        expect(afterBackgroundFailure(afterBackgroundSuccess(), 0, MINUTE).state.failures).toBe(1);
+        expect(afterBackgroundSuccess().told).toBe(false);
+        expect(afterBackgroundFailure(afterBackgroundSuccess(), 0, MINUTE).failures).toBe(1);
+    });
+});
+
+describe("telling the person about a failure streak", () => {
+    const streak = (failures: number, firstAt: number, lastAt: number): IWatchState => ({ failures, retryAt: 0, firstFailureAt: firstAt, lastFailureAt: lastAt, told: false });
+    const NOW = 10 * HOUR;
+    const using = { now: NOW, focused: true, lastActivityAt: NOW - MINUTE };
+
+    it("tells once a streak has lasted, while the person is using Magnus", () => {
+        expect(shouldTellStreak(streak(TELL_AFTER_FAILURES, NOW - TELL_AFTER_MS, NOW), using)).toBe(true);
+    });
+
+    it("stays quiet for a short streak", () => {
+        expect(shouldTellStreak(streak(TELL_AFTER_FAILURES - 1, NOW - HOUR, NOW), using)).toBe(false);
+        expect(shouldTellStreak(streak(10, NOW - TELL_AFTER_MS + 1, NOW), using)).toBe(false);
+        expect(shouldTellStreak(FRESH_WATCH, using)).toBe(false);
+    });
+
+    it("stays quiet when nobody is there: the window has no focus or Magnus was not used lately", () => {
+        const long = streak(8, NOW - 8 * HOUR, NOW);
+
+        expect(shouldTellStreak(long, { ...using, focused: false })).toBe(false);
+        expect(shouldTellStreak(long, { ...using, lastActivityAt: null })).toBe(false);
+        expect(shouldTellStreak(long, { ...using, lastActivityAt: NOW - ACTIVE_WINDOW_MS - 1 })).toBe(false);
+        expect(shouldTellStreak(long, { ...using, lastActivityAt: NOW - ACTIVE_WINDOW_MS })).toBe(true);
+    });
+
+    it("tells at most once per streak", () => {
+        expect(shouldTellStreak(markStreakTold(streak(5, NOW - HOUR, NOW)), using)).toBe(false);
+    });
+
+    it("models the laptop that slept and woke on another network", () => {
+        // Failures pile up overnight with nobody at the window: nothing is shown.
+        let state = FRESH_WATCH;
+        let now = 0;
+
+        for (let i = 0; i < 12; i++) {
+            state = afterBackgroundFailure(state, now, 30 * MINUTE);
+            expect(shouldTellStreak(state, { now, focused: false, lastActivityAt: null })).toBe(false);
+            now = state.retryAt;
+        }
+
+        // In the morning the person opens a Magnus file: that retries now, and a refusal then is told.
+        expect(retryOnActivity(state, now)).toBe(true);
+        state = afterBackgroundFailure(state, now, 30 * MINUTE);
+        expect(shouldTellStreak(state, { now, focused: true, lastActivityAt: now })).toBe(true);
+    });
+
+    it("counts recent activity only while the window has the focus", () => {
+        expect(isActivelyUsing(using)).toBe(true);
+        expect(isActivelyUsing({ ...using, focused: false })).toBe(false);
+        expect(isActivelyUsing({ ...using, lastActivityAt: NOW + MINUTE })).toBe(false);
+    });
+});
+
+describe("retrying when the person uses Magnus", () => {
+    it("retries only during a streak, at most every few minutes", () => {
+        const failed = afterBackgroundFailure(FRESH_WATCH, 1000, 30 * MINUTE);
+
+        expect(retryOnActivity(FRESH_WATCH, 1000)).toBe(false);
+        expect(retryOnActivity(failed, 1000 + ACTIVITY_RETRY_GAP_MS - 1)).toBe(false);
+        expect(retryOnActivity(failed, 1000 + ACTIVITY_RETRY_GAP_MS)).toBe(true);
+    });
+
+    it("retries when the clock went back", () => {
+        expect(retryOnActivity(afterBackgroundFailure(FRESH_WATCH, 10 * MINUTE, MINUTE), 0)).toBe(true);
     });
 });
 

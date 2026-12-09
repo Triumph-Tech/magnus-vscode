@@ -2,6 +2,35 @@
 
 All notable changes to the **Magnus** VS Code extension are documented in this file. Format loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.3.0] - Unreleased
+
+This release adds a review step before changes go live, a way for AI
+agents to work with Magnus safely, and backups to GitHub.
+
+### Added
+
+- **Review mode and pending changes.** In Review mode, the new default,
+  saving a file holds your change as a pending change in the new
+  **Pending** view. Open it to see exactly what changed, then push it
+  or discard it. Nothing is live until you push it. **Direct mode**
+  keeps the old behavior of saving straight to the server, and you can
+  switch each server between the two.
+- **The `magnus` command** for AI agents. It can list, read and change
+  files on your server, and every change it makes waits in the Pending
+  view for you. It cannot push, delete or sign in. Run
+  `magnus help agents` to see how an agent uses it.
+- **MCP for AI agents.** `magnus mcp` offers the same tools over the
+  Model Context Protocol, so any agent that supports MCP can use
+  Magnus. **Copy Setup for AI Agents** in the Pending view copies the
+  entry to add to your agent. The agent built into VS Code gets the
+  Magnus tools by itself on versions of VS Code that support it.
+- **Backup to GitHub.** Copy chosen items to a GitHub repository, by
+  hand, shortly after a push, or when Magnus notices the server
+  changed.
+- **Undo Last Push.** Every write to the server keeps what it replaced,
+  so you can put the earlier version back from **Recently Pushed** in
+  the Pending view.
+
 ## [1.2.0] - Unreleased
 
 This release adds a Getting Started walkthrough and a round of

@@ -18,6 +18,7 @@
  * Code or a real GitHub.
  */
 
+import { mainDomain } from "../batchPending";
 import type { JournalEntry } from "../pendingStore";
 import { splitAttribution } from "./attribution";
 import { hashAgrees, unchangedBlobSha } from "./backupFingerprints";
@@ -48,7 +49,6 @@ import {
     ICommitScope,
     ICommitUnits,
     scopeLabel,
-    serverHost,
     summarizeBackup
 } from "./commitMessages";
 import { gitBlobSha, sha256Hex } from "./gitSha";
@@ -110,7 +110,7 @@ export interface IRunBackupInput {
     files: Iterable<IBackupSourceFile> | AsyncIterable<IBackupSourceFile>;
     /** This computer's journal for the server, from `PendingStore.readJournal`. */
     journal: readonly JournalEntry[];
-    /** Author and committer of the developer commit; committer of the catch-up. */
+    /** The developer who pushed, named as co-author of the developer commit. Magnus authors and commits every commit. */
     developer: ICommitIdentity;
     /** Author of the catch-up commit. Defaults to `MAGNUS_IDENTITY`. */
     magnus?: ICommitIdentity;
@@ -265,7 +265,8 @@ export async function runBackup(input: IRunBackupInput): Promise<BackupResult> {
     const target: IBackupTarget = { ...input.target, baseFolder };
     const magnus = input.magnus ?? MAGNUS_IDENTITY;
     const scope = input.scopeRoots.map(root => scopePrefix(root));
-    const host = serverHost(input.serverUrl);
+    // Commit subjects name the main domain, as the suggested backup folder does.
+    const host = mainDomain(input.serverUrl);
     const say = (step: BackupProgressStep, message: string, done?: number, total?: number): void => input.progress?.({ step, message, done, total });
     const toRepo = (relative: string): string => {
         const path = repoPath(baseFolder, relative);
@@ -371,6 +372,15 @@ export async function runBackup(input: IRunBackupInput): Promise<BackupResult> {
             path: toRepo(BACKUP_MANIFEST_NAME),
             content: new Uint8Array(Buffer.from(serializeBackupManifest(manifest), "utf8"))
         });
+        const scopes: ICommitScope[] = input.scopeRoots.filter(root => root.length > 0).map(root => {
+            const prefix = scopePrefix(root);
+
+            return {
+                name: root[root.length - 1],
+                prefix,
+                first: !Object.keys(previous.files).some(path => prefix === "" || path === prefix || path.startsWith(`${prefix}/`))
+            };
+        });
         const commits: IBackupCommit[] = [];
         let parent = snapshot.head.commitSha;
         let tree = snapshot.head.treeSha;
@@ -380,12 +390,12 @@ export async function runBackup(input: IRunBackupInput): Promise<BackupResult> {
             // With no catch-up to follow, this commit carries the final manifest.
             const manifest = magnusLines.length > 0 ? withWrites(previous, split.developer.map(d => d.change)) : plan.manifest;
             const changes = [...split.developer.map(d => contentOf(d.change.path, d.change.contentUrl)), manifestChange(manifest)];
-            const message = developerCommitMessage({ host, scope: scopeLabel(input.scopeRoots), files: developerLines, units: input.units });
+            const message = developerCommitMessage({ host, scope: scopeLabel(input.scopeRoots), files: developerLines, units: input.units, scopes, pushedBy: input.developer });
 
             say("writing", `Writing ${developerLines.length} files you pushed.`);
             tree = await input.github.createTree(owner, repo, tree, changes, writeProgress);
             say("committing", "Committing your pushes.");
-            parent = await input.github.createCommit(owner, repo, { message, tree, parents: [parent], author: input.developer, committer: input.developer });
+            parent = await input.github.createCommit(owner, repo, { message, tree, parents: [parent], author: magnus, committer: magnus });
             commits.push({ sha: parent, kind: "developer", message, added: count(developerLines, "added"), changed: count(developerLines, "changed"), removed: 0 });
         }
 
@@ -395,21 +405,12 @@ export async function runBackup(input: IRunBackupInput): Promise<BackupResult> {
                 ...plan.remove.map(r => ({ path: toRepo(r.path), remove: true as const })),
                 manifestChange(plan.manifest)
             ];
-            const scopes: ICommitScope[] = input.scopeRoots.filter(root => root.length > 0).map(root => {
-                const prefix = scopePrefix(root);
-
-                return {
-                    name: root[root.length - 1],
-                    prefix,
-                    first: !Object.keys(previous.files).some(path => prefix === "" || path === prefix || path.startsWith(`${prefix}/`))
-                };
-            });
             const message = catchUpCommitMessage({ host, files: magnusLines, scopes });
 
             say("writing", `Writing ${magnusLines.length} other changes from the server.`);
             tree = await input.github.createTree(owner, repo, tree, changes, writeProgress);
             say("committing", "Committing the catch-up.");
-            parent = await input.github.createCommit(owner, repo, { message, tree, parents: [parent], author: magnus, committer: input.developer });
+            parent = await input.github.createCommit(owner, repo, { message, tree, parents: [parent], author: magnus, committer: magnus });
             commits.push({ sha: parent, kind: "catch-up", message, added: count(magnusLines, "added"), changed: count(magnusLines, "changed"), removed: count(magnusLines, "removed") });
         }
 

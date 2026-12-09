@@ -8,6 +8,9 @@
  *   pending/<id>.json      one file per pending change
  *   sessions/<server>.json the signed-in session the extension shares with the CLI
  *   journal/<server>.jsonl what was written to the server from this computer
+ *   undo/<server>-<id>.json one file per recent write to the server: what
+ *                          the file held before, so it can be put back.
+ *                          The newest 20 per server, none older than 14 days
  *   modes.json             servers a person switched to direct mode
  *   locations/<server>.json where files sit in the Servers list, so a
  *                          pending change has a place after a reload
@@ -16,6 +19,10 @@
  *   backup-check/<server>.lock
  *                          which VS Code window does the background backup
  *                          checks for a server; expires on its own
+ *   backup-check/<server>.log.json
+ *                          the last 50 failed background backup checks for a
+ *                          server: when, the HTTP status or kind of error, and
+ *                          the message
  *   bin/                   the `magnus` command
  */
 
@@ -27,6 +34,7 @@ import { BACKUP_SETUP_FILE, IBackupServerSetup, parseBackupSetups, serializeBack
 import { normalizeServer } from "./itemUris";
 import { modeFor, parsePendingRecord, PendingRecord, ServerMode } from "./pendingDecisions";
 import { LocationMemory, parseLocations, serializeLocations, ServerLocations } from "./treeLocations";
+import { buildUndoRecord, newestFirst, parseUndoRecord, planUndoRetention, UndoInput, UndoRecord } from "./undoHistory";
 
 export type JournalEntry = {
     at: string;
@@ -95,6 +103,10 @@ export class PendingStore {
         return join(this.root, "pending");
     }
 
+    public get undoDir(): string {
+        return join(this.root, "undo");
+    }
+
     public get binDir(): string {
         return join(this.root, "bin");
     }
@@ -123,13 +135,17 @@ export class PendingStore {
         return join(this.checkLockDir, `${serverFileKey(serverUrl)}.lock`);
     }
 
+    private checkLogFile(serverUrl: string): string {
+        return join(this.checkLockDir, `${serverFileKey(serverUrl)}.log.json`);
+    }
+
     private get modesFile(): string {
         return join(this.root, "modes.json");
     }
 
     /** Create the folders, private to the user. */
     public async ensure(): Promise<void> {
-        for (const dir of [this.root, this.pendingDir, this.sessionsDir, this.journalDir, this.locationsDir, this.binDir]) {
+        for (const dir of [this.root, this.pendingDir, this.sessionsDir, this.journalDir, this.locationsDir, this.undoDir, this.binDir]) {
             await fs.mkdir(dir, { recursive: true, mode: 0o700 });
         }
     }
@@ -394,6 +410,105 @@ export class PendingStore {
 
     // #endregion
 
+    // #region Undo records
+
+    private undoFile(serverUrl: string, id: string): string {
+        return join(this.undoDir, `${serverFileKey(serverUrl)}-${id}.json`);
+    }
+
+    /**
+     * Keep a record of one write, then remove what is past keeping. Returns
+     * the record, or null when the write was not worth recording.
+     */
+    public async recordWrite(input: UndoInput, now: Date = new Date()): Promise<UndoRecord | null> {
+        const record = buildUndoRecord(input, now);
+
+        if (record) {
+            await this.saveUndo(record, now);
+        }
+
+        return record;
+    }
+
+    public async saveUndo(record: UndoRecord, now: Date = new Date()): Promise<void> {
+        await this.writeAtomic(this.undoFile(record.serverUrl, record.id), JSON.stringify(record, null, 2));
+        await this.listUndo(now);
+    }
+
+    public async readUndo(serverUrl: string, id: string): Promise<UndoRecord | null> {
+        if (!/^[a-f0-9]{16}$/.test(id)) {
+            return null;
+        }
+
+        try {
+            const record = parseUndoRecord(await fs.readFile(this.undoFile(serverUrl, id), "utf8"));
+
+            return record && record.id === id ? record : null;
+        }
+        catch {
+            return null;
+        }
+    }
+
+    /**
+     * Every record still worth keeping, newest first. Records past keeping
+     * are removed on the way, and files that are not records are skipped.
+     */
+    public async listUndo(now: Date = new Date()): Promise<UndoRecord[]> {
+        let names: string[];
+
+        try {
+            names = await fs.readdir(this.undoDir);
+        }
+        catch {
+            return [];
+        }
+
+        const records: UndoRecord[] = [];
+
+        for (const name of names) {
+            if (!name.endsWith(".json")) {
+                continue;
+            }
+
+            try {
+                const record = parseUndoRecord(await fs.readFile(join(this.undoDir, name), "utf8"));
+
+                // A record lives only under its own name, so a copy is never counted twice.
+                if (record && name === `${serverFileKey(record.serverUrl)}-${record.id}.json`) {
+                    records.push(record);
+                }
+            }
+            catch {
+                // Removed meanwhile, or not readable.
+            }
+        }
+
+        const { keep, remove } = planUndoRetention(records, now);
+
+        for (const record of remove) {
+            await this.removeUndo(record.serverUrl, record.id);
+        }
+
+        return keep.sort(newestFirst);
+    }
+
+    public async removeUndo(serverUrl: string, id: string): Promise<boolean> {
+        if (!/^[a-f0-9]{16}$/.test(id)) {
+            return false;
+        }
+
+        try {
+            await fs.unlink(this.undoFile(serverUrl, id));
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    // #endregion
+
     // #region Backup to GitHub
 
     /** Every server's backup setup. A missing or damaged file gives none. */
@@ -452,6 +567,22 @@ export class PendingStore {
         catch {
             // Already gone.
         }
+    }
+
+    /** The text of a server's log of failed background checks, or null when there is none. */
+    public async readCheckLog(serverUrl: string): Promise<string | null> {
+        try {
+            return await fs.readFile(this.checkLogFile(serverUrl), "utf8");
+        }
+        catch {
+            return null;
+        }
+    }
+
+    /** Replace a server's log of failed background checks whole. */
+    public async writeCheckLog(serverUrl: string, text: string): Promise<void> {
+        await fs.mkdir(this.checkLockDir, { recursive: true, mode: 0o700 });
+        await this.writeAtomic(this.checkLogFile(serverUrl), text);
     }
 
     // #endregion

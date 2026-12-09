@@ -5,12 +5,17 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
     findRoot,
     findSetup,
+    folderTakenBy,
     IBackupServerSetup,
     parseBackupSetups,
     parseRepositoryInput,
     quietPeriodMs,
+    longestWaitMs,
+    pushWaitMs,
     serializeBackupSetups,
     suggestBaseFolder,
+    suggestBaseFolderFor,
+    TWO_PART_ENDINGS,
     withBackedUp,
     withoutRoot,
     withRoot,
@@ -155,21 +160,88 @@ describe("finding and changing roots", () => {
 });
 
 describe("suggestBaseFolder", () => {
-    it("drops a leading rock, admin, staff or www label", () => {
+    it("drops any subdomain and keeps the main domain", () => {
         expect(suggestBaseFolder("https://rock.gracechurch.org")).toBe("gracechurch.org");
         expect(suggestBaseFolder("https://admin.gracechurch.org")).toBe("gracechurch.org");
         expect(suggestBaseFolder("https://STAFF.gracechurch.org/page/1")).toBe("gracechurch.org");
         expect(suggestBaseFolder("https://www.gracechurch.org")).toBe("gracechurch.org");
+        expect(suggestBaseFolder("https://my.example.org")).toBe("example.org");
+        expect(suggestBaseFolder("https://portal.gracechurch.org")).toBe("gracechurch.org");
+        expect(suggestBaseFolder("https://rock.sandbox.gracechurch.org")).toBe("gracechurch.org");
     });
 
-    it("keeps the host when no real domain would remain", () => {
+    it("keeps three labels under a two part ending", () => {
+        expect(suggestBaseFolder("https://rock.church.co.uk")).toBe("church.co.uk");
+        expect(suggestBaseFolder("https://church.co.uk")).toBe("church.co.uk");
+        expect(suggestBaseFolder("https://my.church.org.au")).toBe("church.org.au");
+        expect(suggestBaseFolder("https://a.b.church.com.br")).toBe("church.com.br");
+        expect(TWO_PART_ENDINGS).toContain("co.nz");
+        expect(TWO_PART_ENDINGS).toContain("co.za");
+    });
+
+    it("keeps a host with nothing to drop as it is", () => {
         expect(suggestBaseFolder("https://rock.org")).toBe("rock.org");
         expect(suggestBaseFolder("https://rock.local")).toBe("rock.local");
-        expect(suggestBaseFolder("https://portal.gracechurch.org")).toBe("portal.gracechurch.org");
+        expect(suggestBaseFolder("http://rockserver")).toBe("rockserver");
+        expect(suggestBaseFolder("http://192.168.1.20")).toBe("192.168.1.20");
     });
 
-    it("gives a folder name that is safe on every system", () => {
+    it("keeps the port, as a name that is safe on every system", () => {
         expect(suggestBaseFolder("http://localhost:6229")).toBe("localhost-6229");
+        expect(suggestBaseFolder("https://rock.example.org:8443")).toBe("example.org-8443");
+        expect(suggestBaseFolder("http://10.0.0.5:8080")).toBe("10.0.0.5-8080");
+    });
+});
+
+describe("suggestBaseFolderFor", () => {
+    const where = { owner: "example", repo: "rock-backup", branch: "main" };
+    const live = setup({ serverUrl: "https://rock.example.org", baseFolder: "example.org" });
+
+    it("suggests the main domain when nobody else uses it", () => {
+        expect(suggestBaseFolderFor("https://sandbox.example.org", where, [])).toBe("example.org");
+        expect(suggestBaseFolderFor("https://sandbox.example.org", { ...where, branch: "other" }, [live])).toBe("example.org");
+        expect(suggestBaseFolderFor("https://sandbox.example.org", { ...where, repo: "elsewhere" }, [live])).toBe("example.org");
+    });
+
+    it("puts the dropped subdomain after the domain when another server has the folder", () => {
+        expect(suggestBaseFolderFor("https://sandbox.example.org", where, [live])).toBe("example.org-sandbox");
+        expect(suggestBaseFolderFor("https://rock.sandbox.example.org", where, [live])).toBe("example.org-rock-sandbox");
+        expect(suggestBaseFolderFor("https://sandbox.example.org", { ...where, owner: "EXAMPLE" }, [live])).toBe("example.org-sandbox");
+    });
+
+    it("does not count the same server as another one", () => {
+        expect(suggestBaseFolderFor("https://ROCK.example.org/", where, [live])).toBe("example.org");
+    });
+
+    it("adds a number when there is no subdomain or that folder is taken too", () => {
+        const bare = setup({ serverUrl: "https://example.org", baseFolder: "example.org" });
+
+        expect(suggestBaseFolderFor("https://www2.example.org", where, [setup({ serverUrl: "https://x.example.org", baseFolder: "example.org-www2" }), bare])).toBe("example.org-www2-2");
+        expect(suggestBaseFolderFor("https://example.org", where, [live])).toBe("example.org-2");
+    });
+});
+
+describe("folderTakenBy", () => {
+    const live = setup({ serverUrl: "https://rock.example.org", baseFolder: "example.org" });
+    const target = { owner: "example", repo: "rock-backup", branch: "main", baseFolder: "example.org" };
+
+    it("names the other server backing up into the same folder of the same repository and branch", () => {
+        expect(folderTakenBy([live], "https://sandbox.example.org", target)).toBe(live);
+        expect(folderTakenBy([live], "https://sandbox.example.org", { ...target, baseFolder: "/Example.org/" })).toBe(live);
+        expect(folderTakenBy([live], "https://sandbox.example.org", { ...target, repo: "Rock-Backup" })).toBe(live);
+    });
+
+    it("allows a different folder, branch or repository, and the same server", () => {
+        expect(folderTakenBy([live], "https://sandbox.example.org", { ...target, baseFolder: "example.org-sandbox" })).toBeUndefined();
+        expect(folderTakenBy([live], "https://sandbox.example.org", { ...target, branch: "sandbox" })).toBeUndefined();
+        expect(folderTakenBy([live], "https://sandbox.example.org", { ...target, repo: "other" })).toBeUndefined();
+        expect(folderTakenBy([live], "https://rock.example.org", target)).toBeUndefined();
+    });
+
+    it("treats the top of the repository as a folder like any other", () => {
+        const top = setup({ serverUrl: "https://a.org", baseFolder: "" });
+
+        expect(folderTakenBy([top], "https://b.org", { ...target, baseFolder: "" })).toBe(top);
     });
 });
 
@@ -189,14 +261,33 @@ describe("parseRepositoryInput", () => {
     });
 });
 
+describe("pushWaitMs", () => {
+    const quiet = 60 * 60000;
+    const longest = 240 * 60000;
+
+    it("waits the quiet period after a push", () => {
+        expect(pushWaitMs(1000, 1000, quiet, longest)).toBe(quiet);
+    });
+
+    it("never waits past the longest wait after the first push of the run", () => {
+        expect(pushWaitMs(0, 210 * 60000, quiet, longest)).toBe(30 * 60000);
+        expect(pushWaitMs(0, 300 * 60000, quiet, longest)).toBe(0);
+    });
+
+    it("reads the longest wait from the setting, four hours by default", () => {
+        expect(longestWaitMs(undefined)).toBe(240 * 60000);
+        expect(longestWaitMs(90)).toBe(90 * 60000);
+    });
+});
+
 describe("quietPeriodMs", () => {
-    it("defaults to five minutes and never goes under one", () => {
-        expect(quietPeriodMs(undefined)).toBe(5 * 60000);
-        expect(quietPeriodMs("10")).toBe(5 * 60000);
+    it("defaults to an hour and never goes under one", () => {
+        expect(quietPeriodMs(undefined)).toBe(60 * 60000);
+        expect(quietPeriodMs("10")).toBe(60 * 60000);
         expect(quietPeriodMs(10)).toBe(10 * 60000);
         expect(quietPeriodMs(0)).toBe(60000);
         expect(quietPeriodMs(-3)).toBe(60000);
-        expect(quietPeriodMs(Number.NaN)).toBe(5 * 60000);
+        expect(quietPeriodMs(Number.NaN)).toBe(60 * 60000);
     });
 });
 

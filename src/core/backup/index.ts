@@ -8,6 +8,7 @@
 export * from "./attribution";
 export * from "./backupManifest";
 export * from "./backupMessages";
+export * from "./backupChoice";
 export * from "./backupFingerprints";
 export * from "./backupPaths";
 export * from "./backupPlan";

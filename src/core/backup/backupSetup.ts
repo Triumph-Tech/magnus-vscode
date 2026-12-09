@@ -75,8 +75,6 @@ export interface IBackupServerSetup extends IBackupTarget {
     roots: IBackupRoot[];
 }
 
-const LEADING_LABELS = ["rock", "admin", "staff", "www"];
-
 function isStringArray(value: unknown): value is string[] {
     return Array.isArray(value) && value.every(v => typeof v === "string");
 }
@@ -280,23 +278,130 @@ export function withTarget(setup: IBackupServerSetup, target: IBackupTarget): IB
 }
 
 /**
- * A folder name to suggest for a server: its host, without a leading
- * `rock.`, `admin.`, `staff.` or `www.` label when a real domain remains.
- * `https://rock.gracechurch.org` suggests `gracechurch.org`.
+ * Endings that take two labels, such as `co.uk`, so the main domain under
+ * them keeps three: `www.church.co.uk` suggests `church.co.uk`.
  */
-export function suggestBaseFolder(serverUrl: string): string {
-    const authority = normalizeServer(serverUrl).replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
-    const labels = authority.split(".");
-    const rest = labels.slice(1).join(".");
+export const TWO_PART_ENDINGS: readonly string[] = [
+    "co.uk", "org.uk", "ac.uk", "me.uk", "ltd.uk", "plc.uk",
+    "com.au", "org.au", "net.au", "edu.au", "asn.au",
+    "co.nz", "org.nz", "net.nz", "ac.nz",
+    "co.za", "org.za", "net.za",
+    "com.br", "org.br", "net.br",
+    "com.mx", "org.mx",
+    "co.jp", "or.jp",
+    "co.in", "org.in",
+    "com.sg", "org.sg",
+    "co.ke", "or.ke",
+    "com.ng", "org.ng",
+    "com.ph", "org.ph"
+];
 
-    const host = labels.length > 2 && LEADING_LABELS.includes(labels[0]) && rest.includes(".") ? rest : authority;
+/** A host split into its main domain and the labels in front of it. */
+function splitHost(serverUrl: string): { domain: string; subdomain: string; port: string } {
+    const authority = normalizeServer(serverUrl).replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/^[^@]*@/, "");
+    const portMatch = /^(.*?)(:\d+)?$/.exec(authority);
+    const host = portMatch ? portMatch[1] : authority;
+    const port = portMatch && portMatch[2] ? portMatch[2] : "";
+    const labels = host.split(".");
+    const isAddress = host.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(host);
 
+    if (isAddress || labels.length < 3 || labels.some(l => l === "")) {
+        return { domain: host, subdomain: "", port };
+    }
+
+    const lastTwo = labels.slice(-2).join(".");
+    const keep = TWO_PART_ENDINGS.includes(lastTwo) ? 3 : 2;
+
+    if (labels.length <= keep) {
+        return { domain: host, subdomain: "", port };
+    }
+
+    return { domain: labels.slice(-keep).join("."), subdomain: labels.slice(0, -keep).join("."), port };
+}
+
+function safeFolder(name: string): string {
     try {
-        return normalizeBaseFolder(host);
+        return normalizeBaseFolder(name);
     }
     catch {
         return "";
     }
+}
+
+/**
+ * A folder name to suggest for a server: its main domain, without any
+ * subdomain, so partners sort by name. `https://rock.gracechurch.org` and
+ * `https://my.gracechurch.org` both suggest `gracechurch.org`. Addresses,
+ * `localhost` and names with no dots stay as they are. A port is kept.
+ */
+export function suggestBaseFolder(serverUrl: string): string {
+    const { domain, port } = splitHost(serverUrl);
+
+    return safeFolder(`${domain}${port}`);
+}
+
+function sameRepositoryAndBranch(a: Pick<IBackupTarget, "owner" | "repo" | "branch">, b: Pick<IBackupTarget, "owner" | "repo" | "branch">): boolean {
+    return a.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase() && a.branch === b.branch;
+}
+
+/**
+ * The other server whose backup already goes to this folder of the same
+ * repository and branch, if any. Folders are compared without letter case,
+ * since a checkout on Windows or a Mac cannot keep two that differ only so.
+ */
+export function folderTakenBy(
+    setups: readonly IBackupServerSetup[],
+    serverUrl: string,
+    target: IBackupTarget
+): IBackupServerSetup | undefined {
+    let folder: string;
+
+    try {
+        folder = normalizeBaseFolder(target.baseFolder).toLowerCase();
+    }
+    catch {
+        return undefined;
+    }
+
+    return setups.find(s => !sameServer(s.serverUrl, serverUrl)
+        && sameRepositoryAndBranch(s, target)
+        && s.baseFolder.toLowerCase() === folder);
+}
+
+/**
+ * The folder to suggest for a server going to this repository and branch.
+ * Normally its main domain. When another server already backs up there, the
+ * dropped subdomain goes after the domain, `example.org-sandbox`, so the two
+ * sit side by side; a number is added if that is taken too.
+ */
+export function suggestBaseFolderFor(
+    serverUrl: string,
+    target: Pick<IBackupTarget, "owner" | "repo" | "branch">,
+    setups: readonly IBackupServerSetup[]
+): string {
+    const { domain, subdomain, port } = splitHost(serverUrl);
+    const free = (folder: string): boolean => folder !== "" && !folderTakenBy(setups, serverUrl, { ...target, baseFolder: folder });
+    const plain = safeFolder(`${domain}${port}`);
+
+    if (plain === "" || free(plain)) {
+        return plain;
+    }
+
+    const extra = subdomain === "" ? "" : safeFolder(`${domain}${port}-${subdomain.replace(/\./g, "-")}`);
+
+    if (extra !== "" && free(extra)) {
+        return extra;
+    }
+
+    const stem = extra !== "" ? extra : plain;
+
+    for (let n = 2; n < 100; n++) {
+        if (free(`${stem}-${n}`)) {
+            return `${stem}-${n}`;
+        }
+    }
+
+    return stem;
 }
 
 /**
@@ -320,7 +425,23 @@ export function parseRepositoryInput(text: string): { owner: string; repo: strin
 
 /** The quiet period after a push before an automatic backup, from the setting. At least one minute. */
 export function quietPeriodMs(setting: unknown): number {
-    const minutes = typeof setting === "number" && Number.isFinite(setting) ? setting : 5;
+    const minutes = typeof setting === "number" && Number.isFinite(setting) ? setting : 60;
 
     return Math.max(1, minutes) * 60 * 1000;
+}
+
+/** The longest a push waits for its backup while more pushes keep arriving, from the setting. At least one minute. */
+export function longestWaitMs(setting: unknown): number {
+    const minutes = typeof setting === "number" && Number.isFinite(setting) ? setting : 240;
+
+    return Math.max(1, minutes) * 60 * 1000;
+}
+
+/**
+ * How long to wait after a push before backing up. Each push restarts the
+ * quiet period, so a run of pushes becomes one commit, but never later than
+ * the longest wait after the first push of the run.
+ */
+export function pushWaitMs(firstPushAt: number, now: number, quietMs: number, longestMs: number): number {
+    return Math.max(0, Math.min(quietMs, firstPushAt + longestMs - now));
 }

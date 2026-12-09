@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { planShellSetup, SETUP_MARKER } from "../core/shellSetup";
+import { commandShims, planShellSetup, SETUP_MARKER } from "../core/shellSetup";
 
 const HOME = "/Users/jay";
 const BIN = "/Users/jay/.magnus/bin";
@@ -75,5 +75,30 @@ describe("planShellSetup", () => {
     it("leaves Windows to the user's path setting", () => {
         expect(planShellSetup({ ...base, platform: "win32", binDir: "C:\\Users\\jay\\.magnus\\bin" }))
             .toEqual({ kind: "windows-user-path", binDir: "C:\\Users\\jay\\.magnus\\bin" });
+    });
+});
+
+describe("commandShims", () => {
+    const cli = "C:\\Users\\Pat Lee\\.vscode\\extensions\\magnus-1.3.0\\dist\\cli.js";
+    const runtime = "C:\\Program Files (x86)\\Microsoft VS Code\\Code.exe";
+
+    it("keeps the arguments out of any bracketed block on Windows", () => {
+        const lines = commandShims(cli, runtime).windowsShim.split("\r\n");
+
+        expect(lines.filter(line => line.includes("%*"))).toEqual([`node "${cli}" %*`, `"${runtime}" "${cli}" %*`]);
+        expect(lines.some(line => /^\s*\)|\($/.test(line))).toBe(false);
+        expect(lines).toContain("setlocal");
+    });
+
+    it("doubles a percent sign in a Windows path", () => {
+        expect(commandShims("C:\\50%\\cli.js", "C:\\Code.exe").windowsShim).toContain('node "C:\\50%%\\cli.js" %*');
+    });
+
+    it("prefers Node and falls back to the runtime VS Code ships on Mac and Linux", () => {
+        const text = commandShims("/x/dist/cli.js", "/Applications/Code").unixShim;
+
+        expect(text.startsWith("#!/bin/sh\n")).toBe(true);
+        expect(text).toContain('exec node "/x/dist/cli.js" "$@"');
+        expect(text).toContain('ELECTRON_RUN_AS_NODE=1 exec "/Applications/Code" "/x/dist/cli.js" "$@"');
     });
 });

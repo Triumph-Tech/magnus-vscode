@@ -49,7 +49,7 @@ afterEach(() => rmSync(work, { recursive: true, force: true }));
 
 describe("pushPending", () => {
     it("writes, journals and clears when the server still holds the base", async () => {
-        expect(await pushPending(id, deps())).toEqual({ kind: "pushed", storedDifferently: false });
+        expect(await pushPending(id, deps())).toMatchObject({ kind: "pushed", storedDifferently: false });
         expect(writes).toEqual(["new"]);
         expect(asked).toEqual([]);
         expect(await store.listPending()).toEqual([]);
@@ -96,7 +96,7 @@ describe("pushPending", () => {
     it("overwrites a changed file once the person confirms", async () => {
         live = "edited by someone else";
 
-        expect(await pushPending(id, deps({ confirmStale: async () => true }))).toEqual({ kind: "pushed", storedDifferently: false });
+        expect(await pushPending(id, deps({ confirmStale: async () => true }))).toMatchObject({ kind: "pushed", storedDifferently: false });
         expect(live).toBe("new");
         expect(await store.listPending()).toEqual([]);
     });
@@ -121,8 +121,50 @@ describe("pushPending", () => {
     it("reports when the server keeps different bytes, and journals what it kept", async () => {
         const normalizing = deps({ write: async (_url, content) => { live = `${Buffer.from(content).toString("utf8")}\r\n`; } });
 
-        expect(await pushPending(id, normalizing)).toEqual({ kind: "pushed", storedDifferently: true });
+        expect(await pushPending(id, normalizing)).toMatchObject({ kind: "pushed", storedDifferently: true });
         expect((await store.readJournal(SERVER))[0].fingerprint).toBe(fingerprint(bytes("new\r\n")));
+    });
+
+    it("remembers what the push replaced, so it can be undone", async () => {
+        const result = await pushPending(id, deps());
+
+        expect(result.kind === "pushed" && result.undo).toMatchObject({
+            source: "push",
+            contentUrl: URL_A,
+            displayPath: "/Mobile Applications/My App/Home.xaml",
+            previousSha256: fingerprint(bytes("old")),
+            writtenSha256: fingerprint(bytes("new")),
+            note: "Reworded"
+        });
+        expect(await store.listUndo(new Date("2026-12-04T19:30:00.000Z"))).toHaveLength(1);
+    });
+
+    it("remembers a Push Mine Anyway with what it overwrote", async () => {
+        live = "edited by someone else";
+
+        const result = await pushPending(id, deps({ confirmStale: async () => true }));
+
+        expect(result.kind === "pushed" && result.undo?.previousSha256).toBe(fingerprint(bytes("edited by someone else")));
+    });
+
+    it("still pushes when the undo record cannot be kept", async () => {
+        const logged: unknown[] = [];
+        const original = store.recordWrite.bind(store);
+
+        store.recordWrite = async () => {
+            throw new Error("disk full");
+        };
+
+        try {
+            expect(await pushPending(id, deps({ log: error => logged.push(error) }))).toMatchObject({ kind: "pushed", undo: null });
+        }
+        finally {
+            store.recordWrite = original;
+        }
+
+        expect(live).toBe("new");
+        expect(await store.listPending()).toEqual([]);
+        expect(logged).toHaveLength(1);
     });
 
     it("does nothing for a pending change that is gone", async () => {

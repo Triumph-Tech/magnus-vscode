@@ -224,7 +224,7 @@ describe("pageUnits", () => {
         const files = [...paths.values()].map(path => ({ path, kind: "changed" as const }));
         const subject = developerCommitMessage({ host: "rock.example.org", scope: "Main App", files, units: pageUnits(entries) }).split("\n")[0];
 
-        expect(subject).toBe("Magnus push: rock.example.org Main App, 2 pages (5 files)");
+        expect(subject).toBe("Magnus push: Main App (rock.example.org), 2 pages");
     });
 
     it("gives nothing when there are no pages, so the subject counts files", () => {

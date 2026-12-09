@@ -9,8 +9,12 @@ import { Secrets } from "./secrets";
 import { MagnusHttpError, describeHttpFailure } from "./httpErrors";
 import { normalizeFlatTreeResponse } from "./flatTree";
 import { IStampObservation } from "./pollDecisions";
+import { maySignInAfterForbidden } from "./core/backup/forbiddenRetry";
 
 const authenticationCookies: Record<string, string> = {};
+
+/** When a 403 last led to a fresh sign-in, per server, so a real refusal does not cause a sign-in storm. */
+const forbiddenSignInAt: Record<string, number> = {};
 
 let sessionListener: ((serverUrl: string, cookie: string) => void) | undefined;
 
@@ -208,7 +212,8 @@ export class Api {
      * recovering from a single expired-cookie scenario by forcing a fresh
      * login and retrying once. Any repeat 401 — or a failed re-login —
      * surfaces as an `AuthenticationError` that callers can treat as a
-     * "please re-authenticate" signal.
+     * "please re-authenticate" signal. A 403 gets one fresh sign-in and one
+     * retry too, rate limited per server; see `retryAfterForbidden`.
      *
      * @param serverBaseUrl The base URL (scheme + authority) of the server.
      * @param makeRequest Callback that performs the actual HTTP call given a cookie value.
@@ -229,6 +234,9 @@ export class Api {
         }
 
         let response = await makeRequest(cookie);
+        if (response.status === 403) {
+            return this.retryAfterForbidden(serverBaseUrl, response, makeRequest);
+        }
         if (response.status !== 401) {
             return response;
         }
@@ -255,6 +263,40 @@ export class Api {
             );
         }
         return response;
+    }
+
+    /**
+     * After a 403: the Magnus plugin also answers 403 when it does not
+     * recognise the session, for example after the computer moved to another
+     * network. Sign in afresh and retry once, at most once per server every
+     * few minutes (see `core/backup/forbiddenRetry.ts`). When the sign-in
+     * fails, is not due, or the retry is refused again, the caller gets a 403
+     * back and reports it as before.
+     */
+    private async retryAfterForbidden<T>(
+        serverBaseUrl: string,
+        forbidden: AxiosResponse<T>,
+        makeRequest: (cookie: string) => Promise<AxiosResponse<T>>
+    ): Promise<AxiosResponse<T>> {
+        const now = Date.now();
+
+        if (!maySignInAfterForbidden(forbiddenSignInAt[serverBaseUrl], now)) {
+            return forbidden;
+        }
+
+        forbiddenSignInAt[serverBaseUrl] = now;
+
+        if (!await this.login(serverBaseUrl)) {
+            console.warn(`Magnus: ${serverBaseUrl} refused a request (403) and signing in again did not work.`);
+            return forbidden;
+        }
+
+        const retried = await makeRequest(authenticationCookies[serverBaseUrl]);
+
+        if (retried.status === 403) {
+            console.warn(`Magnus: ${serverBaseUrl} refused a request (403) again after signing in afresh.`);
+        }
+        return retried;
     }
 
     // #endregion

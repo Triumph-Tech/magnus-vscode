@@ -117,3 +117,23 @@ export function directServersTooltip(hosts: string[]): string {
         ? `Direct mode on ${hosts[0]}. Saving a file, or a change from an AI agent, goes live on this server at once. Click to change.`
         : `Direct mode on ${hosts.join(", ")}. Saving a file, or a change from an AI agent, goes live on these servers at once. Click to change.`;
 }
+
+/**
+ * After a push or discard, whether to bring the file itself forward. Only
+ * when it already had a tab of its own: the review closing never opens a new
+ * tab for a file the person did not have open.
+ */
+export function showFileAfterTidyUp(fileTabOpen: boolean, reviewClosed: boolean, startedHere: boolean): boolean {
+    return fileTabOpen && (reviewClosed || startedHere);
+}
+
+/**
+ * The Pending view's count badge. It counts pending changes only: the
+ * Recently Pushed list below them is history, not something waiting.
+ * Undefined when nothing is pending.
+ */
+export function pendingViewBadge(shown: { pending: number; recentWrites: number }): { value: number; tooltip: string } | undefined {
+    const count = shown.pending;
+
+    return count > 0 ? { value: count, tooltip: count === 1 ? "1 pending change" : `${count} pending changes` } : undefined;
+}
